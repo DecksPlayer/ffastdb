@@ -752,6 +752,9 @@ class BTree {
 
   Future<void> _writeNode(BTreeNode node) async {
     _nodeCache[node.pageIndex] = node; // keep node cache coherent
+    if (_nodeCache.length > _nodeCacheCapacity) {
+      _nodeCache.remove(_nodeCache.keys.first);
+    }
     await pageManager.writePage(node.pageIndex, node.serialize());
   }
 

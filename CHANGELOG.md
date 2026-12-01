@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.2
+
+### Fixed
+
+- WAL transactions over 8 MB (streaming mode) could invert write/truncate order on commit and crash recovery.
+- Transaction rollbacks left write-behind enabled, broke `EncryptedStorageStrategy` cache/size sync, or left `_inTransaction` stuck on setup failure.
+- `insertAll()` inside a transaction broke batching and notified watchers before commit; failed chunks left stale secondary indexes.
+- Schema migrations did not rebuild secondary indexes; `put()` now validates the 32-bit ID limit (`<= 0x7FFFFFFE`).
+- Web (`IndexedDbStorageStrategy` / `LocalStorageStrategy`): partial writes to unloaded 64 KB chunks zeroed existing data, and `truncate()` was not persisted on `flush()`.
+- `BitmaskIndex` returned empty for `startsWith()`/`contains()` and failed to sort `bool`; `FtsIndex` now supports Unicode, `fts('prefix*')` wildcards, and no longer hijacks `contains()`/`equals()`/`startsWith()`.
+- `sortBy(..., descending: true)` placed missing fields first on small results; `SortedIndex.addAll()` duplicated existing IDs; `not().alwaysTrue().sortBy()` returned all documents.
+- `FastBinaryWriter` encoded `Uint8List` as `List<int>`; `DocumentCodec`/`FastBinaryReader` now guard against corrupt oversized lengths and deep nesting; `TypeRegistry` validates `typeId` range and dynamic fallbacks.
+- Hardened file locking, `truncate()` zeroing, `BufferedStorageStrategy` reads, `reindex()`/`batch` locking, and `close()`/`watch()`/`ffastdb` lifecycle handling.
+
 ## 1.0.1
 
 ### Fixed

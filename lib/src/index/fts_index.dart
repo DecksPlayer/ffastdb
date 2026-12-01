@@ -42,23 +42,26 @@ class FtsIndex extends SecondaryIndex {
   @override
   String get fieldName => _fieldName;
 
+  static final RegExp _tokenSplit = RegExp(r'[^\p{L}\p{N}_]+', unicode: true);
+  static final RegExp _querySplit = RegExp(r'[^\p{L}\p{N}_*]+', unicode: true);
+
   /// Tokenizes text into searchable tokens.
   /// - Converts to lowercase
-  /// - Splits on whitespace and punctuation
-  /// - Removes empty tokens
+  /// - Splits on whitespace and punctuation (Unicode-aware)
+  /// - Removes empty and single-character tokens
   static List<String> tokenize(String text) {
     if (text.isEmpty) return [];
 
-    // Convert to lowercase and split on non-alphanumeric characters
-    final tokens = text.toLowerCase().split(RegExp(r'[^\w]+'));
-
-    // Filter empty tokens and apply min length (3 chars for better results)
+    final tokens = text.toLowerCase().split(_tokenSplit);
     return tokens.where((t) => t.isNotEmpty && t.length >= 2).toList();
   }
 
   @override
   void add(int docId, dynamic value) {
-    if (value is! String) return;
+    if (value is! String) {
+      if (_docTokens.containsKey(docId)) remove(docId, null);
+      return;
+    }
 
     // Idempotency: re-adding the same docId first removes its previous
     // tokens — otherwise stale tokens stay in the inverted index forever
@@ -146,27 +149,45 @@ class FtsIndex extends SecondaryIndex {
   List<int> _runSearch(String query) {
     if (query.isEmpty) return [];
 
-    final tokens = tokenize(query);
-    if (tokens.isEmpty) return [];
+    // Split preserving trailing '*' so wildcard prefix queries like 'lond*'
+    // route to searchPrefix() instead of stripping '*'.
+    final rawTerms = query
+        .toLowerCase()
+        .split(_querySplit)
+        .where((t) => t.isNotEmpty)
+        .toList();
+    if (rawTerms.isEmpty) return [];
 
-    // Get matching docs for each token
     final results = <int>{};
     bool first = true;
+    bool hadValidTerm = false;
 
-    for (final token in tokens) {
-      final matches = _tokenIndex[token] ?? const <int>{};
+    for (final raw in rawTerms) {
+      final isPrefix = raw.endsWith('*');
+      final term = raw.replaceAll('*', '');
+      if (term.isEmpty) continue;
+      if (!isPrefix && term.length < 2) continue;
+
+      hadValidTerm = true;
+      final Set<int> matches;
+      if (isPrefix) {
+        matches = searchPrefix(term).toSet();
+      } else {
+        matches = _tokenIndex[term] ?? const <int>{};
+      }
+
       if (first) {
         results.addAll(matches);
         first = false;
       } else {
-        // Intersect: keep only docs that match all tokens
+        // Intersect: keep only docs that match all terms
         results.retainAll(matches);
       }
 
       if (results.isEmpty) break; // Early exit if no matches
     }
 
-    // .toList() already creates a new list, so we are safe here
+    if (!hadValidTerm) return [];
     return results.toList()..sort();
   }
 

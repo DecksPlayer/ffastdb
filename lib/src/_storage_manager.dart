@@ -39,7 +39,12 @@ class _StorageManager {
         if (blob.isNotEmpty) persistable.add((typeTag: 5, blob: blob));
       }
     }
-    if (persistable.isEmpty) return;
+    if (persistable.isEmpty) {
+      // Clear any stale secondary-index block pointer so a future session
+      // cannot load an outdated blob from a prior run.
+      await _db.storage.write(16, Uint8List(8));
+      return;
+    }
 
     final buf = BytesBuilder();
     final countBytes = Uint8List(4);
@@ -293,7 +298,7 @@ class _StorageManager {
       _db._batchEntries.clear();
 
       await _db._primaryIndex.insert(0, 0);
-      _db._dataOffset = await _db.storage.size;
+      _db._dataOffset = _db.dataStorage != null ? 0 : await _db.storage.size;
 
       // Zero out the secondary-index block pointer (bytes 16-23) so that
       // loadIndexes() on the next open does not find a stale offset/length
@@ -307,7 +312,10 @@ class _StorageManager {
       if (!_db._inTransaction && wal != null) await wal.commit();
       _db._notifyWatchersBatch();
     } catch (e) {
-      if (!_db._inTransaction && wal != null) await wal.rollback();
+      if (!_db._inTransaction && wal != null) {
+        await wal.rollback();
+        await _db._reloadEncryptedWrappers();
+      }
       rethrow;
     }
   }

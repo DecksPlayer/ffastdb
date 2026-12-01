@@ -136,6 +136,12 @@ class WalStorageStrategy implements StorageStrategy {
   /// Highest end offset written by the open transaction (for [size]).
   int _txExtent = 0;
 
+  /// True once the open transaction crossed [_txStreamThreshold]. Sticky for
+  /// the rest of the transaction so all subsequent writes go to [_streamBuffer]
+  /// in strict temporal order (never out-of-order back into [_txEntries]).
+  bool _txStreaming = false;
+  bool _txTruncateStreamed = false;
+
   void _resetTx() {
     _txEntries.clear();
     _txStreamed.clear();
@@ -144,6 +150,32 @@ class WalStorageStrategy implements StorageStrategy {
     _txExtent = 0;
     _txBufferedBytes = 0;
     _txTruncateTo = null;
+    _txStreaming = false;
+    _txTruncateStreamed = false;
+  }
+
+  /// Switches the current transaction into sticky streaming mode, flushing
+  /// any pending truncate and buffered RAM entries into [_streamBuffer] in
+  /// exact temporal order so WAL replay order == write order.
+  void _enterStreamingMode() {
+    if (_txStreaming) return;
+    _txStreaming = true;
+    final trunc = _txTruncateTo;
+    if (trunc != null && !_txTruncateStreamed) {
+      _encodeWalEntry(_streamBuffer, _kEntryTruncate, _txId, trunc, Uint8List(0));
+      _streamBufferBytes += 25 + 4;
+      _txTruncateStreamed = true;
+    }
+    for (final e in _txEntries) {
+      final walPos = _walPos + _streamBufferBytes;
+      _encodeWalEntry(_streamBuffer, _kEntryWrite, e.txId, e.offset, e.data);
+      _streamBufferBytes += 25 + e.data.length + 4;
+      _streamedIndex.add(_txStreamed.length, e.offset, e.data.length);
+      _txStreamed.add((offset: e.offset, length: e.data.length, walPos: walPos));
+    }
+    _txEntries.clear();
+    _txIndex.clear();
+    _txBufferedBytes = 0;
   }
 
   void _addTxEntry(int offset, Uint8List data) {
@@ -334,6 +366,7 @@ class WalStorageStrategy implements StorageStrategy {
 
   /// Commits the current transaction.
   Future<void> commit() async {
+    _checkUsable();
     if (!_txOpen) return;
 
     // 0. Flush any streamed entries still sitting in the rolling buffer so
@@ -346,7 +379,7 @@ class WalStorageStrategy implements StorageStrategy {
     //    encoded FIRST so replay order matches commit order.
     final walBytes = BytesBuilder();
     final truncateTo = _txTruncateTo;
-    if (truncateTo != null) {
+    if (truncateTo != null && !_txTruncateStreamed) {
       _encodeWalEntry(
           walBytes, _kEntryTruncate, _txId, truncateTo, Uint8List(0));
     }
@@ -394,6 +427,7 @@ class WalStorageStrategy implements StorageStrategy {
     } catch (e) {
       // Committed but half-applied: block further operations until recovery.
       _poisoned = true;
+      _txOpen = false;
       rethrow;
     }
     // Entries are durable on the main file now — the WAL may be discarded.
@@ -588,7 +622,12 @@ class WalStorageStrategy implements StorageStrategy {
   Future<void> _applyPending({required bool fsyncWal}) async {
     if (_pending.isEmpty) return;
     if (fsyncWal) await _wal.flush();
-    await _applyCoalesced(_pending);
+    try {
+      await _applyCoalesced(_pending);
+    } catch (_) {
+      _poisoned = true;
+      rethrow;
+    }
     _pending.clear();
     _pendingIndex.clear();
     _pendingExtent = 0;
@@ -613,14 +652,13 @@ class WalStorageStrategy implements StorageStrategy {
   Future<void> write(int offset, Uint8List data) async {
     _checkUsable();
     if (_txOpen) {
-      if (_txBufferedBytes + data.length <= _txStreamThreshold) {
+      if (!_txStreaming && _txBufferedBytes + data.length <= _txStreamThreshold) {
         // Small transactions: buffer in RAM (fast path).
         _addTxEntry(offset, data);
       } else {
-        // Huge transactions (e.g. insertAll of 1M docs): the entry's data is
-        // never held in RAM as a whole (bounds RAM) — its ENCODED bytes go
-        // into a small rolling buffer instead, flushed to the WAL file every
-        // few MB rather than with one write() syscall per entry.
+        // Huge transactions (e.g. insertAll of 1M docs): switch permanently to
+        // streaming mode for this tx so all writes land in the WAL in order.
+        if (!_txStreaming) _enterStreamingMode();
         final walPos = _walPos + _streamBufferBytes;
         _encodeWalEntry(_streamBuffer, _kEntryWrite, _txId, offset, data);
         _streamBufferBytes += 25 + data.length + 4; // header + data + CRC
@@ -734,12 +772,21 @@ class WalStorageStrategy implements StorageStrategy {
 
   @override
   Future<void> close() async {
-    if (_txOpen) await commit(); // Auto-commit on close
-    // Durable and with an empty WAL: the next open has nothing to replay.
-    // A poisoned WAL keeps its content — recovery needs it.
-    if (!_poisoned) await _checkpoint();
-    await _main.close();
-    await _wal.close();
+    try {
+      if (_txOpen && !_poisoned) await commit(); // Auto-commit on close
+      // Durable and with an empty WAL: the next open has nothing to replay.
+      // A poisoned WAL keeps its content — recovery needs it.
+      if (!_poisoned) await _checkpoint();
+    } finally {
+      Object? mainErr;
+      try {
+        await _main.close();
+      } catch (e) {
+        mainErr = e;
+      }
+      await _wal.close();
+      if (mainErr != null) throw mainErr;
+    }
   }
 
   @override

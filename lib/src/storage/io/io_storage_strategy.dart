@@ -14,10 +14,16 @@ final int pid_ = pid;
 /// - **Async-safe writes**: Flushes are only triggered explicitly or on close.
 /// - **Size tracking**: Tracks the logical end-of-file for append operations.
 class IoStorageStrategy implements StorageStrategy {
+  /// In-process lock registry: on POSIX fcntl(F_SETLK) locks are per-process,
+  /// not per-handle, so a second handle in the same process would otherwise
+  /// succeed and closing it would silently release the first handle's lock.
+  static final Set<String> _processLocks = <String>{};
+
   final String path;
   RandomAccessFile? _file;
   RandomAccessFile? _lockFile;
   int _cachedSize = 0;
+  bool _holdsProcessLock = false;
 
   /// Serializes all operations on [_file].
   ///
@@ -45,42 +51,60 @@ class IoStorageStrategy implements StorageStrategy {
     if (!await dbFile.exists()) {
       await dbFile.create(recursive: true);
     }
-    // Capture the logical file size BEFORE opening.
-    // On some platforms (Windows) FileMode.write truncates the file to zero on
-    // open, so we must read the length first via a stat() call, not via the
-    // RandomAccessFile handle.
-    final preOpenSize = await dbFile.length();
-    // Open in append mode to avoid truncation, but then use setPosition() 
-    // for random access. FileMode.write truncates existing files.
-    _file = await dbFile.open(mode: FileMode.append);
-    await _file!.setPosition(0);
-    _cachedSize = preOpenSize;
-
-    // Acquire an exclusive file lock (blocks other processes)
+    // Acquire the exclusive lock FIRST (before stat/open) so _cachedSize
+    // cannot be read stale while another writer is still finishing, and so
+    // a lock failure never leaks an open _file handle.
     await _acquireFileLock();
+    try {
+      final preOpenSize = await dbFile.length();
+      _file = await dbFile.open(mode: FileMode.append);
+      await _file!.setPosition(0);
+      _cachedSize = preOpenSize;
+    } catch (_) {
+      await _releaseFileLock();
+      rethrow;
+    }
+  }
+
+  Future<void> _releaseFileLock() async {
+    try {
+      await _lockFile?.unlock();
+      await _lockFile?.close();
+    } catch (_) {}
+    _lockFile = null;
+    if (_holdsProcessLock) {
+      _processLocks.remove(File(path).absolute.path);
+      _holdsProcessLock = false;
+    }
+    // Only delete the sidecar .lock file on Windows (on POSIX, unlinking a
+    // lock file after unlock races with another process locking the old inode).
+    if (Platform.isWindows) {
+      try {
+        final lockFile = File('$path.lock');
+        if (await lockFile.exists()) await lockFile.delete();
+      } catch (_) {}
+    }
   }
 
   /// Acquires an OS-level exclusive lock on a `.lock` sidecar file.
   /// Throws [StateError] if another process already holds the lock.
   Future<void> _acquireFileLock() async {
+    final absPath = File(path).absolute.path;
+    if (_processLocks.contains(absPath)) {
+      throw StateError(
+          'FastDB: Cannot open "$path" — already open in this process. '
+          'Close the existing instance first.');
+    }
     final lockPath = '$path.lock';
     final lockFile = File(lockPath);
 
-    // NON-blocking exclusive lock, with a short retry loop. Two requirements
-    // meet here:
-    //  1. A live owner must make us FAIL (never wait forever on
-    //     FileLock.blockingExclusive — that froze apps on startup).
-    //  2. After an owner is SIGKILLed, the OS may take a few milliseconds to
-    //     release the byte-range lock (observed on Windows in the soak test:
-    //     open() right after kill+exitCode intermittently hit errno 33).
-    //     Retrying briefly bridges that release latency; a genuinely live
-    //     owner holds the lock continuously and we still fail — just after
-    //     ~2 s instead of instantly.
     const maxAttempts = 20;
     Object? lastError;
     for (var attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        _lockFile = await lockFile.open(mode: FileMode.write);
+        // Use FileMode.append (never FileMode.write / O_TRUNC) so we do not
+        // truncate a live owner's lock file before acquiring the OS lock.
+        _lockFile = await lockFile.open(mode: FileMode.append);
         await _lockFile!.lock(FileLock.exclusive);
 
         // Write our PID so the lock is inspectable
@@ -92,6 +116,8 @@ class IoStorageStrategy implements StorageStrategy {
         pidBytes[3] = (pid >> 24) & 0xFF;
         await _lockFile!.setPosition(0);
         await _lockFile!.writeFrom(pidBytes);
+        _processLocks.add(absPath);
+        _holdsProcessLock = true;
         return;
       } catch (e) {
         lastError = e;
@@ -131,14 +157,7 @@ class IoStorageStrategy implements StorageStrategy {
       }
     });
 
-    // Release and delete lock file
-    try {
-      await _lockFile?.unlock();
-      await _lockFile?.close();
-      _lockFile = null;
-      final lockFile = File('$path.lock');
-      if (await lockFile.exists()) await lockFile.delete();
-    } catch (_) {}
+    await _releaseFileLock();
 
     final err = flushError;
     if (err != null) throw err;
@@ -152,14 +171,16 @@ class IoStorageStrategy implements StorageStrategy {
     if (size <= 0) return Future.value(Uint8List(0));
 
     return _locked(() async {
-      await _file!.setPosition(offset);
+      final f = _file;
+      if (f == null) throw StateError('Storage not open');
+      await f.setPosition(offset);
       final buf = Uint8List(size);
       // Use the tracked size — _file.length() is an fstat(2) syscall per read.
       final available = _cachedSize - offset;
       if (available <= 0) return buf;
 
       final toRead = available < size ? available : size;
-      await _file!.readInto(buf, 0, toRead);
+      await f.readInto(buf, 0, toRead);
       return buf;
     });
   }
@@ -168,8 +189,10 @@ class IoStorageStrategy implements StorageStrategy {
   Future<void> write(int offset, Uint8List data) {
     if (_file == null) throw StateError('Storage not open');
     return _locked(() async {
-      await _file!.setPosition(offset);
-      await _file!.writeFrom(data);
+      final f = _file;
+      if (f == null) throw StateError('Storage not open');
+      await f.setPosition(offset);
+      await f.writeFrom(data);
       final end = offset + data.length;
       if (end > _cachedSize) _cachedSize = end;
     });
@@ -196,8 +219,10 @@ class IoStorageStrategy implements StorageStrategy {
   Future<void> truncate(int size) {
     if (_file == null) throw StateError('Storage not open');
     return _locked(() async {
-      await _file!.truncate(size);
-      if (size < _cachedSize) _cachedSize = size;
+      final f = _file;
+      if (f == null) throw StateError('Storage not open');
+      await f.truncate(size);
+      _cachedSize = size;
     });
   }
 

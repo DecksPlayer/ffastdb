@@ -9,12 +9,20 @@ class _CrudOperations {
   Future<int> insertImpl(dynamic doc) async {
     final wal = _db._wal;
     final hasWal = !_db._inTransaction && !_db._batchMode && wal != null;
-    final id = _db._nextId++;
+    final savedNextId = _db._nextId;
+    final id = _db._nextId;
+    // Serialize BEFORE mutating any state or opening WAL so serialization
+    // failures leave DB state untouched.
+    final data = _db._serialize(doc, id: id);
 
+    final savedRoot = _db._primaryIndex.rootPage;
+    final savedDataOffset = _db._dataOffset;
+    final savedFreeList = hasWal ? _db._pageManager.snapshotFreeList() : null;
+
+    _db._nextId = id + 1;
     if (hasWal) await wal.beginTransaction();
 
     try {
-      final data = _db._serialize(doc, id: id);
       final targetStorage = _db.dataStorage ?? _db.storage;
       final offset = _db._dataOffset;
 
@@ -23,19 +31,11 @@ class _CrudOperations {
       }
 
       // Straight into the B-Tree, also in batch/transaction mode (dirty
-      // pages under write-behind — cheap, and discarded on rollback). The
-      // old deferral to a bulkLoad at commit lost every update/put/delete of
-      // that document made later in the same transaction: the commit
-      // re-applied the original insert on top of them.
+      // pages under write-behind — cheap, and discarded on rollback).
       await _db._primaryIndex.insert(id, offset);
       await _db._syncDataOffset(data.length);
 
       if (!_db._batchMode) {
-        // Header FIRST: it must become durable in the same flush/transaction
-        // as the document + B-Tree pages, or a dirty close leaves persisted
-        // docs unreachable (stale rootPage/nextId). With a WAL it is
-        // journaled in the same tx; wal.commit() then provides durability —
-        // an intermediate flush of the main file would be a wasted fsync.
         await _db._saveHeader();
         if (!hasWal && targetStorage.needsExplicitFlush) {
           await targetStorage.flush();
@@ -43,48 +43,62 @@ class _CrudOperations {
         }
       }
 
+      if (hasWal) await wal.commit();
       if (doc is Map) _db._indexDocument(id, Map<String, dynamic>.from(doc));
-      // Always: a query inside a transaction/batch must see this write.
       _db._queryCache.clear();
       if (!_db._batchMode) _db._notifyWatchers(doc);
-      if (hasWal) await wal.commit();
       _db._adjustLiveCount(1);
       return id;
     } catch (e) {
-      if (hasWal) await wal.rollback();
+      if (hasWal) {
+        _db._nextId = savedNextId;
+        _db._primaryIndex.rootPage = savedRoot;
+        _db._dataOffset = savedDataOffset;
+        await wal.rollback();
+        await _db._reloadEncryptedWrappers();
+        _db._pageManager.clearDirtyPages();
+        _db._pageManager.clearLruCache();
+        if (savedFreeList != null) _db._pageManager.restoreFreeList(savedFreeList);
+        _db._primaryIndex.clearNodeCache();
+        _db._queryCache.clear();
+      }
       rethrow;
     }
   }
 
   /// Encapsulates the logic for put() with manual key.
   Future<void> putImpl(int id, dynamic value) async {
-    // ids <= 0 would be persisted but NEVER reachable by queries
-    // (rangeSearch/isNull-complement start at 1) — reject them loudly.
-    if (id < 1) {
-      throw ArgumentError.value(
-          id, 'id', 'FastDB ids must be >= 1 (ids <= 0 are not reachable by queries)');
+    // ids <= 0 would be persisted but NEVER reachable by queries;
+    // ids > 0x7FFFFFFE overflow 32-bit B-Tree keys and _nextId header field.
+    if (id < 1 || id > 0x7FFFFFFE) {
+      throw RangeError.range(
+        id,
+        1,
+        0x7FFFFFFE,
+        'id',
+        'FastDB ids must be between 1 and 2147483646 (0x7FFFFFFE)',
+      );
     }
+    // Serialize BEFORE mutating any state or opening WAL.
+    final data = _db._serialize(value, id: id);
+
     final oldOffset = await _db._primaryIndex.search(id);
     final existed = oldOffset != null;
+    final existing = existed ? await _db._readAt(oldOffset) : null;
 
     final wal = _db._wal;
     final hasWal = !_db._inTransaction && !_db._batchMode && wal != null;
+    final savedNextId = _db._nextId;
+    final savedRoot = _db._primaryIndex.rootPage;
+    final savedDataOffset = _db._dataOffset;
+    final savedDeletedCount = _db._deletedCount;
+    final savedFreeList = hasWal ? _db._pageManager.snapshotFreeList() : null;
+
     if (hasWal) await wal.beginTransaction();
 
     try {
-      if (oldOffset != null) {
-        _db._deletedCount++;
-        final existing = await _db._readAt(oldOffset);
-        if (existing is Map) {
-          _db._removeDocument(id, Map<String, dynamic>.from(existing));
-        } else {
-          for (final idx in _db._secondaryIndexes.values) {
-            idx.removeById(id);
-          }
-        }
-      }
+      if (existed) _db._deletedCount++;
 
-      final data = _db._serialize(value, id: id);
       final targetStorage = _db.dataStorage ?? _db.storage;
       final offset = _db._dataOffset;
       if (!targetStorage.writeSync(offset, data)) {
@@ -94,21 +108,44 @@ class _CrudOperations {
       await _db._syncDataOffset(data.length);
       if (id >= _db._nextId) _db._nextId = id + 1;
       if (!_db._batchMode) {
-        // Header FIRST so it is durable in the same flush/tx (see insertImpl).
         await _db._saveHeader();
-        // Flush skipped with a WAL: wal.commit() provides durability.
         if (!hasWal && _db.storage.needsExplicitFlush) {
           await targetStorage.flush();
           if (_db.dataStorage != null) await _db.storage.flush();
         }
       }
+      if (hasWal) await wal.commit();
+
+      if (existed) {
+        if (existing is Map) {
+          _db._removeDocument(id, Map<String, dynamic>.from(existing));
+        } else {
+          for (final idx in _db._secondaryIndexes.values) {
+            idx.removeById(id);
+          }
+        }
+      }
       if (value is Map) _db._indexDocument(id, Map<String, dynamic>.from(value));
       _db._queryCache.clear();
-      _db._notifyWatchers(value);
-      if (hasWal) await wal.commit();
+      if (!_db._batchMode) {
+        if (existed && existing is Map) _db._notifyWatchers(existing);
+        _db._notifyWatchers(value);
+      }
       if (!existed) _db._adjustLiveCount(1);
     } catch (e) {
-      if (hasWal) await wal.rollback();
+      if (hasWal) {
+        _db._nextId = savedNextId;
+        _db._primaryIndex.rootPage = savedRoot;
+        _db._dataOffset = savedDataOffset;
+        _db._deletedCount = savedDeletedCount;
+        await wal.rollback();
+        await _db._reloadEncryptedWrappers();
+        _db._pageManager.clearDirtyPages();
+        _db._pageManager.clearLruCache();
+        if (savedFreeList != null) _db._pageManager.restoreFreeList(savedFreeList);
+        _db._primaryIndex.clearNodeCache();
+        _db._queryCache.clear();
+      }
       rethrow;
     }
   }
@@ -124,16 +161,20 @@ class _CrudOperations {
     }
     final oldOffset = await _db._primaryIndex.search(id);
     final merged = Map<String, dynamic>.from(existing as Map<String, dynamic>)..addAll(fields);
+    // Serialize BEFORE mutating any state or opening WAL.
+    final data = _db._serialize(merged, id: id);
 
     final wal = _db._wal;
     final hasWal = !_db._inTransaction && !_db._batchMode && wal != null;
+    final savedRoot = _db._primaryIndex.rootPage;
+    final savedDataOffset = _db._dataOffset;
+    final savedDeletedCount = _db._deletedCount;
+    final savedFreeList = hasWal ? _db._pageManager.snapshotFreeList() : null;
+
     if (hasWal) await wal.beginTransaction();
     try {
       if (oldOffset != null) _db._deletedCount++;
 
-      _db._removeDocument(id, Map<String, dynamic>.from(existing));
-
-      final data = _db._serialize(merged, id: id);
       final targetStorage = _db.dataStorage ?? _db.storage;
       final offset = _db._dataOffset;
 
@@ -143,24 +184,34 @@ class _CrudOperations {
 
       await _db._primaryIndex.insert(id, offset);
       await _db._syncDataOffset(data.length);
-      _db._indexDocument(id, Map<String, dynamic>.from(merged));
-      // Always: a query inside a transaction/batch must see this write.
-      _db._queryCache.clear();
 
       if (!_db._batchMode) {
-        // Header FIRST so it is durable in the same flush (see insertImpl).
         await _db._saveHeader();
-        // Skipped with a WAL: wal.commit() below provides durability.
         if (!hasWal && targetStorage.needsExplicitFlush) {
           await targetStorage.flush();
           if (_db.dataStorage != null) await _db.storage.flush();
         }
-        _db._notifyWatchers(merged);
       }
       if (hasWal) await wal.commit();
+
+      _db._removeDocument(id, Map<String, dynamic>.from(existing));
+      _db._indexDocument(id, Map<String, dynamic>.from(merged));
+      _db._queryCache.clear();
+      if (!_db._batchMode) _db._notifyWatchers(merged);
       return true;
     } catch (e) {
-      if (hasWal) await wal.rollback();
+      if (hasWal) {
+        _db._primaryIndex.rootPage = savedRoot;
+        _db._dataOffset = savedDataOffset;
+        _db._deletedCount = savedDeletedCount;
+        await wal.rollback();
+        await _db._reloadEncryptedWrappers();
+        _db._pageManager.clearDirtyPages();
+        _db._pageManager.clearLruCache();
+        if (savedFreeList != null) _db._pageManager.restoreFreeList(savedFreeList);
+        _db._primaryIndex.clearNodeCache();
+        _db._queryCache.clear();
+      }
       rethrow;
     }
   }
@@ -174,10 +225,26 @@ class _CrudOperations {
 
     final wal = _db._wal;
     final hasWal = !_db._inTransaction && !_db._batchMode && wal != null;
+    final savedRoot = _db._primaryIndex.rootPage;
+    final savedDataOffset = _db._dataOffset;
+    final savedDeletedCount = _db._deletedCount;
+    final savedFreeList = hasWal ? _db._pageManager.snapshotFreeList() : null;
+
     if (hasWal) await wal.beginTransaction();
     try {
       await _db._primaryIndex.delete(id);
       await _db._syncDataOffset(0);
+      _db._deletedCount++;
+      if (!_db._batchMode) {
+        await _db._saveHeader();
+        final targetStorage = _db.dataStorage ?? _db.storage;
+        if (!hasWal && targetStorage.needsExplicitFlush) {
+          await targetStorage.flush();
+          if (_db.dataStorage != null) await _db.storage.flush();
+        }
+      }
+      if (hasWal) await wal.commit();
+
       if (doc is Map) {
         _db._removeDocument(id, Map<String, dynamic>.from(doc));
       } else {
@@ -185,30 +252,26 @@ class _CrudOperations {
           idx.removeById(id);
         }
       }
-      _db._deletedCount++;
-      // Always: a query inside a transaction/batch must see this write.
       _db._queryCache.clear();
-      if (!_db._batchMode) {
-        // Header FIRST, then flush: delete must be durable on storages with
-        // explicit flush (IndexedDB) — previously it never flushed here and a
-        // dirty tab close silently lost the deletion.
-        await _db._saveHeader();
-        final targetStorage = _db.dataStorage ?? _db.storage;
-        // Skipped with a WAL: wal.commit() below provides durability.
-        if (!hasWal && targetStorage.needsExplicitFlush) {
-          await targetStorage.flush();
-          if (_db.dataStorage != null) await _db.storage.flush();
-        }
-        _db._notifyWatchers(doc);
-      }
-      if (hasWal) await wal.commit();
+      if (!_db._batchMode) _db._notifyWatchers(doc);
       _db._adjustLiveCount(-1);
       if (_db._autoCompactThreshold > 0 && !_db._inTransaction && !_db._batchMode) {
         await _db._maybeAutoCompact();
       }
       return true;
     } catch (e) {
-      if (hasWal) await wal.rollback();
+      if (hasWal) {
+        _db._primaryIndex.rootPage = savedRoot;
+        _db._dataOffset = savedDataOffset;
+        _db._deletedCount = savedDeletedCount;
+        await wal.rollback();
+        await _db._reloadEncryptedWrappers();
+        _db._pageManager.clearDirtyPages();
+        _db._pageManager.clearLruCache();
+        if (savedFreeList != null) _db._pageManager.restoreFreeList(savedFreeList);
+        _db._primaryIndex.clearNodeCache();
+        _db._queryCache.clear();
+      }
       rethrow;
     }
   }

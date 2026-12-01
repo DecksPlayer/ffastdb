@@ -129,8 +129,10 @@ class PageManager {
     if (pageIndex <= 0) return; // never free the header page
     _cache.invalidate(pageIndex);
     _dirtyPages.remove(pageIndex);
-    _freePages.add(pageIndex);
-    _freeListDirty = true;
+    if (!_freePages.contains(pageIndex)) {
+      _freePages.add(pageIndex);
+      _freeListDirty = true;
+    }
   }
 
   /// Copy of the free list, taken before a transaction/batch so a rollback
@@ -168,6 +170,7 @@ class PageManager {
       bd.setUint32(4 + i * 4, _freePages[i], Endian.little);
     }
     await storage.write(25, bytes);
+    _cache.invalidate(0);
     _freeListDirty = false;
   }
 
@@ -177,13 +180,17 @@ class PageManager {
     _freePages.clear();
     final head = await storage.read(25, 4);
     if (head.length < 4) return;
-    final count = ByteData.view(head.buffer).getUint32(0, Endian.little);
+    final count = ByteData.sublistView(head).getUint32(0, Endian.little);
     if (count == 0 || count > maxPersistedFreePages) return;
     final bytes = await storage.read(29, count * 4);
     if (bytes.length < count * 4) return;
-    final bd = ByteData.view(bytes.buffer);
+    final bd = ByteData.sublistView(bytes);
+    final seen = <int>{};
     for (int i = 0; i < count; i++) {
-      _freePages.add(bd.getUint32(i * 4, Endian.little));
+      final idx = bd.getUint32(i * 4, Endian.little);
+      if (idx > 0 && seen.add(idx)) {
+        _freePages.add(idx);
+      }
     }
     _freeListDirty = false;
   }

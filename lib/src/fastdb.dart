@@ -6,6 +6,7 @@ import 'package:meta/meta.dart';
 import 'storage/storage_strategy.dart';
 import 'storage/page_manager.dart';
 import 'storage/wal_storage_strategy.dart';
+import 'storage/encrypted_storage_strategy.dart';
 import 'index/btree.dart';
 import 'index/hash_index.dart';
 import 'index/sorted_index.dart';
@@ -496,7 +497,23 @@ class FastDB {
   /// iteration (default 32). Increase for faster storage, decrease for
   /// memory-constrained environments.
   Future<void> reindex({String? field, int batchSize = 32}) =>
-      _indexMgr.reindex(field: field, batchSize: batchSize);
+      _exclusiveWrite(() => _indexMgr.reindex(field: field, batchSize: batchSize));
+
+  /// Invalidates sector caches and reloads logical sizes on any
+  /// [EncryptedStorageStrategy] wrapping a rolled-back WAL.
+  Future<void> _reloadEncryptedWrappers() async {
+    Future<void> walk(StorageStrategy? s) async {
+      var cur = s;
+      while (cur != null) {
+        if (cur is EncryptedStorageStrategy) {
+          await cur.reloadState();
+        }
+        cur = cur.innerStorage;
+      }
+    }
+    await walk(storage);
+    await walk(dataStorage);
+  }
 
   // ─── Open / Close ─────────────────────────────────────────────────────────
 
@@ -505,6 +522,9 @@ class FastDB {
     Map<int, dynamic Function(dynamic)>? migrations,
     void Function(double)? onProgress,
   }) async {
+    // Allow reopening a previously closed FastDB instance cleanly.
+    _isClosed = false;
+    _deletedCount = 0;
     // Clear this instance's query cache when (re)opening.
     _queryCache.clear();
     _liveCount = null;
@@ -595,6 +615,9 @@ class FastDB {
       // next open retries cleanly from scratch.
       await transaction(() async {
         await _runMigrations(currentVersion, _schemaVersion, migrations);
+        if (_secondaryIndexes.isNotEmpty) {
+          await _indexMgr.rebuildSecondaryIndexes();
+        }
         await _saveHeader();
       });
     }
@@ -603,6 +626,9 @@ class FastDB {
   /// Closes the database and releases all resources.
   Future<void> close() async {
     if (_isClosed) return; // Already closed
+    if (_inOwnTransaction) {
+      throw StateError('FastDB: Cannot call close() inside an active transaction.');
+    }
 
     // Use the exclusive lock to ensure all pending writes are finished before closing.
     // We cannot use _exclusive() helper because it checks _isClosed.
@@ -694,7 +720,10 @@ class FastDB {
   Future<List<int>> insertAll(List<dynamic> docs) =>
       _exclusiveWrite(() => _batchOps.insertAllImpl(docs));
 
-  Future<void> beginBatch() async {
+  Future<void> beginBatch() =>
+      _inOwnTransaction ? _beginBatchImpl() : _exclusiveWrite(_beginBatchImpl);
+
+  Future<void> _beginBatchImpl() async {
     // Checkpoint pre-existing dirty pages FIRST. Rollback paths
     // (transaction/updateWhere/insertAll) discard the dirty pages of the
     // failed batch — they must contain ONLY batch writes, never earlier
@@ -704,36 +733,54 @@ class FastDB {
     _enableWriteBehind(); // Enable write-behind mode for faster B-Tree operations
   }
 
-  Future<void> commitBatch() async {
+  Future<void> commitBatch() =>
+      _inOwnTransaction ? _commitBatchImpl() : _exclusiveWrite(_commitBatchImpl);
+
+  Future<void> _commitBatchImpl() async {
     if (!_batchMode) return;
 
     final wal = _wal;
     final manageWal = !_inTransaction && wal != null;
-    if (manageWal) await wal.beginTransaction();
+    bool walStarted = false;
+    try {
+      if (manageWal) {
+        await wal.beginTransaction();
+        walStarted = true;
+      }
 
-    if (_batchEntries.isNotEmpty) {
-      await _primaryIndex.bulkLoad(_batchEntries);
+      if (_batchEntries.isNotEmpty) {
+        await _primaryIndex.bulkLoad(_batchEntries);
+        _batchEntries.clear();
+      }
+
+      _batchMode = false;
+      _disableWriteBehind();
+      await _pageManager.flushDirty();
+      await _saveHeader();
+      await dataStorage?.flush();
+      await storage.flush();
+
+      if (manageWal) await wal.commit();
+
+      if (dataStorage == null) {
+        _dataOffset = await storage.size;
+      }
+
+      // Results cached before or during the batch are stale now.
+      _queryCache.clear();
+      // Every watcher — including non-indexed fields and the '' wildcard used
+      // by QueryBuilder.watch(), which the old indexed-only loop skipped.
+      _notifyWatchersBatch();
+    } catch (_) {
+      _batchMode = false;
       _batchEntries.clear();
+      _disableWriteBehind();
+      if (walStarted) {
+        await wal!.rollback();
+        await _reloadEncryptedWrappers();
+      }
+      rethrow;
     }
-
-    _batchMode = false;
-    _disableWriteBehind();
-    await _pageManager.flushDirty();
-    await dataStorage?.flush();
-    await storage.flush();
-    await _saveHeader();
-
-    if (manageWal) await wal.commit();
-
-    if (dataStorage == null) {
-      _dataOffset = await storage.size;
-    }
-
-    // Results cached before or during the batch are stale now.
-    _queryCache.clear();
-    // Every watcher — including non-indexed fields and the '' wildcard used
-    // by QueryBuilder.watch(), which the old indexed-only loop skipped.
-    _notifyWatchersBatch();
   }
 
   /// Updates all documents matching [queryFn] — atomically: if any update
@@ -797,58 +844,67 @@ class FastDB {
   /// transaction.
   Future<T> _runTransaction<T>(Future<T> Function() fn) async {
     if (_inTransaction) return fn();
-    {
-      _inTransaction = true;
-      final token = Object();
-      _txToken = token;
-      final savedNextId = _nextId;
-      final savedLiveCount = _liveCount;
-      final savedRoot = _primaryIndex.rootPage;
-      // compact() and migrations move _dataOffset — restore it on rollback
-      // or subsequent writes would land at stale offsets.
-      final savedDataOffset = _dataOffset;
-      final wal = _wal;
+    final savedNextId = _nextId;
+    final savedLiveCount = _liveCount;
+    final savedRoot = _primaryIndex.rootPage;
+    // compact() and migrations move _dataOffset — restore it on rollback
+    // or subsequent writes would land at stale offsets.
+    final savedDataOffset = _dataOffset;
+    final wal = _wal;
 
+    bool walStarted = false;
+    List<int>? savedFreeList;
+
+    _inTransaction = true;
+    final token = Object();
+    _txToken = token;
+
+    try {
       // Checkpoint pre-transaction dirty pages BEFORE opening the WAL tx:
       // they are committed state and must not join (and be lost with) a
       // possible rollback.
       await _pageManager.flushDirty();
-      final savedFreeList = _pageManager.snapshotFreeList();
-      if (wal != null) await wal.beginTransaction();
+      savedFreeList = _pageManager.snapshotFreeList();
+      if (wal != null) {
+        await wal.beginTransaction();
+        walStarted = true;
+      }
 
-      try {
-        await beginBatch();
-        final result = await runZoned(fn, zoneValues: {_txZoneKey: token});
-        await commitBatch();
-        if (wal != null) await wal.commit();
-        return result;
-      } catch (e) {
-        _nextId = savedNextId;
-        _liveCount = savedLiveCount;
-        _primaryIndex.rootPage = savedRoot;
-        _dataOffset = savedDataOffset;
-        if (wal != null) await wal.rollback();
-        // Clear batch entries and CACHE on rollback to prevent them from leaking into next operations.
-        // Dirty pages at this point are transaction-only (pre-tx state was
-        // flushed before opening the tx) — safe to discard. LRU-cached pages
-        // may hold post-tx reads — must be invalidated.
-        _batchEntries.clear();
-        _batchMode = false;
-        _pageManager.clearDirtyPages();
-        _pageManager.clearLruCache();
+      await _beginBatchImpl();
+      final result = await runZoned(fn, zoneValues: {_txZoneKey: token});
+      await _commitBatchImpl();
+      if (wal != null) await wal.commit();
+      return result;
+    } catch (e) {
+      _nextId = savedNextId;
+      _liveCount = savedLiveCount;
+      _primaryIndex.rootPage = savedRoot;
+      _dataOffset = savedDataOffset;
+      if (walStarted) {
+        await wal!.rollback();
+        await _reloadEncryptedWrappers();
+      }
+      // Clear batch entries, disable write-behind, and invalidate caches on
+      // rollback so aborted state never leaks into subsequent operations.
+      _batchEntries.clear();
+      _batchMode = false;
+      _disableWriteBehind();
+      _pageManager.clearDirtyPages();
+      _pageManager.clearLruCache();
+      if (savedFreeList != null) {
         // Pages freed inside the tx belong to the tree restored above.
         _pageManager.restoreFreeList(savedFreeList);
-        _primaryIndex.clearNodeCache();
-        _queryCache.clear();
-        // Roll back SECONDARY indexes too: aborted operations already mutated
-        // them eagerly. Rebuild from the restored primary index (rollback is
-        // rare — correctness over speed here).
-        await _indexMgr.rebuildSecondaryIndexes();
-        rethrow;
-      } finally {
-        _inTransaction = false;
-        _txToken = null;
       }
+      _primaryIndex.clearNodeCache();
+      _queryCache.clear();
+      // Roll back SECONDARY indexes too: aborted operations already mutated
+      // them eagerly. Rebuild from the restored primary index (rollback is
+      // rare — correctness over speed here).
+      await _indexMgr.rebuildSecondaryIndexes();
+      rethrow;
+    } finally {
+      _inTransaction = false;
+      _txToken = null;
     }
   }
 
@@ -1121,6 +1177,7 @@ class FastDB {
   // ─── Reactive Watchers ────────────────────────────────────────────────────
 
   Stream<List<int>> watch(String field) async* {
+    if (_isClosed) return;
     // 1. Emit current state immediately
     final idx = _secondaryIndexes[field];
     if (idx != null) {
@@ -1128,6 +1185,10 @@ class FastDB {
     } else {
       yield await _primaryIndex.rangeSearch(1, _nextId - 1);
     }
+
+    // If close() ran while suspended at yield above, do not register a leaked
+    // StreamController into _watchers.
+    if (_isClosed) return;
 
     // 2. Yield future updates from the broadcast controller
     if (!_watchers.containsKey(field)) {
@@ -1259,20 +1320,24 @@ class FastDB {
   /// disk storage.
   dynamic _deserializeRecord(Uint8List fullData, int length, int offset) {
     final int totalSize = 4 + length + 4;
+    if (fullData.length < totalSize) {
+      throw StateError(
+        'FastDB: Truncated record at offset $offset '
+        '(expected $totalSize bytes, got ${fullData.length}).',
+      );
+    }
     // Verify CRC — same check as the sync path (_readAtSync).
     // Views, not copies: fullData is a fresh buffer owned by this read.
     final body = Uint8List.sublistView(fullData, 4, 4 + length);
-    if (fullData.length >= totalSize) {
-      final storedCrc = _readInt32(fullData, 4 + length);
-      final computedCrc = _crc32(body);
-      if (storedCrc != 0 && storedCrc != computedCrc) {
-        throw StateError(
-          'FastDB: CRC32 mismatch at offset $offset '
-          '(stored 0x${storedCrc.toRadixString(16)}, '
-          'computed 0x${computedCrc.toRadixString(16)}). '
-          'Document data may be corrupted.',
-        );
-      }
+    final storedCrc = _readInt32(fullData, 4 + length);
+    final computedCrc = _crc32(body);
+    if (storedCrc != 0 && storedCrc != computedCrc) {
+      throw StateError(
+        'FastDB: CRC32 mismatch at offset $offset '
+        '(stored 0x${storedCrc.toRadixString(16)}, '
+        'computed 0x${computedCrc.toRadixString(16)}). '
+        'Document data may be corrupted.',
+      );
     }
 
     // Migration helper for backwards compatibility

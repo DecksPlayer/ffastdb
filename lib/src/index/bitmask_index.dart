@@ -38,7 +38,10 @@ class BitmaskIndex implements SecondaryIndex {
   final Map<dynamic, List<int>> _lookupCache = {};
 
   BitmaskIndex(this.fieldName, {int maxDocId = 1 << 16}) // 64K docs default, grows automatically
-      : _maxDocId = maxDocId;
+      : _maxDocId = maxDocId < _bitsPerWord ? _bitsPerWord : maxDocId;
+
+  static dynamic _normKey(dynamic value) =>
+      value is DateTime ? value.toUtc() : value;
 
   int get _wordCount => (_maxDocId + _bitsPerWord - 1) ~/ _bitsPerWord;
 
@@ -50,24 +53,29 @@ class BitmaskIndex implements SecondaryIndex {
   /// a null bucket in the bitset.
   @override
   void add(int docId, dynamic fieldValue) {
-    if (fieldValue == null || docId < 0) return;
+    if (docId < 0) return;
+    if (fieldValue == null) {
+      removeById(docId);
+      return;
+    }
+    final key = _normKey(fieldValue);
 
     // Idempotency: re-adding a docId under a different value first clears
     // the stale bit — add() is safe without a prior remove().
     final existing = _reverse[docId];
-    if (existing != null && existing != fieldValue) {
+    if (existing != null && existing != key) {
       remove(docId, existing);
     }
 
     if (docId >= _maxDocId) _grow(docId + 1);
 
-    _bitsets.putIfAbsent(fieldValue, () => Uint32List(_wordCount));
-    final bits = _bitsets[fieldValue]!;
+    _bitsets.putIfAbsent(key, () => Uint32List(_wordCount));
+    final bits = _bitsets[key]!;
     if (!_isBitSet(bits, docId)) {
       _setBit(bits, docId);
       _size++;
-      _reverse[docId] = fieldValue;
-      _lookupCache.remove(fieldValue); // invalidate cached list
+      _reverse[docId] = key;
+      _lookupCache.remove(key); // invalidate cached list
     }
   }
 
@@ -81,6 +89,7 @@ class BitmaskIndex implements SecondaryIndex {
   /// Grows [_maxDocId] to accommodate at least [minDocId] documents,
   /// and expands all existing bitsets to the new word count.
   void _grow(int minDocId) {
+    if (_maxDocId < _bitsPerWord) _maxDocId = _bitsPerWord;
     while (_maxDocId < minDocId) {
       _maxDocId *= 2;
     }
@@ -138,24 +147,50 @@ class BitmaskIndex implements SecondaryIndex {
       final matching = lookup(value).toSet();
       return all().where((id) => !matching.contains(id));
     }
+    if (operator == 'startsWith' && value is String) {
+      final result = Uint32List(_wordCount);
+      for (final e in _bitsets.entries) {
+        if (e.key is String && (e.key as String).startsWith(value)) {
+          final bits = e.value;
+          for (int i = 0; i < _wordCount; i++) {
+            result[i] |= bits[i];
+          }
+        }
+      }
+      return _bitsToList(result, _highestDocId);
+    }
+    if (operator == 'contains' && value is String) {
+      final result = Uint32List(_wordCount);
+      for (final e in _bitsets.entries) {
+        if (e.key is String && (e.key as String).contains(value)) {
+          final bits = e.value;
+          for (int i = 0; i < _wordCount; i++) {
+            result[i] |= bits[i];
+          }
+        }
+      }
+      return _bitsToList(result, _highestDocId);
+    }
     return [];
   }
 
   @override
   List<int> lookup(dynamic value) {
-    final bitset = _bitsets[value];
+    final key = _normKey(value);
+    final bitset = _bitsets[key];
     if (bitset == null) return const [];
     // Return a COPY of the cached list — callers mutating the result would
     // otherwise corrupt the shared cache (and lookupCount with it).
-    final cached = _lookupCache[value] ??= _bitsToList(bitset, _highestDocId);
+    final cached = _lookupCache[key] ??= _bitsToList(bitset, _highestDocId);
     return List<int>.of(cached);
   }
 
   @override
   int lookupCount(dynamic value) {
-    final cached = _lookupCache[value];
+    final key = _normKey(value);
+    final cached = _lookupCache[key];
     if (cached != null) return cached.length;
-    final bitset = _bitsets[value];
+    final bitset = _bitsets[key];
     if (bitset == null) return 0;
 
     if (_highestDocId < 0) return 0;
@@ -214,23 +249,44 @@ class BitmaskIndex implements SecondaryIndex {
   }
 
   /// Returns the raw bitset for a given value (for manual intersections).
-  Uint32List? rawBitset(dynamic value) => _bitsets[value];
+  Uint32List? rawBitset(dynamic value) => _bitsets[_normKey(value)];
+
+  static int _typeRank(dynamic v) {
+    if (v is num) return 0;
+    if (v is String) return 1;
+    if (v is bool) return 2;
+    if (v is DateTime) return 3;
+    return 4;
+  }
+
+  static int _compareKeys(dynamic a, dynamic b) {
+    if (identical(a, b)) return 0;
+    if (a is num && b is num) return a.compareTo(b);
+    if (a is String && b is String) return a.compareTo(b);
+    if (a is bool && b is bool) return a == b ? 0 : (a ? 1 : -1);
+    if (a is DateTime && b is DateTime) {
+      return a.microsecondsSinceEpoch.compareTo(b.microsecondsSinceEpoch);
+    }
+    final ra = _typeRank(a);
+    final rb = _typeRank(b);
+    if (ra != rb) return ra.compareTo(rb);
+    if (a is Comparable && b is Comparable) {
+      try {
+        return a.compareTo(b);
+      } catch (_) {}
+    }
+    return a.toString().compareTo(b.toString());
+  }
 
   @override
   List<MapEntry<dynamic, List<int>>> sorted({bool descending = false}) {
     final entries = _bitsets.entries
         .map((e) => MapEntry<dynamic, List<int>>(e.key, _bitsToList(e.value, _highestDocId)))
         .toList();
-    try {
-      entries.sort((a, b) {
-        if (a.key is Comparable && b.key is Comparable) {
-          return descending
-              ? (b.key as Comparable).compareTo(a.key)
-              : (a.key as Comparable).compareTo(b.key);
-        }
-        return 0;
-      });
-    } catch (_) {}
+    entries.sort((a, b) {
+      final c = _compareKeys(a.key, b.key);
+      return descending ? -c : c;
+    });
     return entries;
   }
 

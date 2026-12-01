@@ -47,9 +47,11 @@ class BTreeNode {
 
     // Internal nodes have numKeys+1 children; leaves have numKeys values
     for (final v in values) {
-      // Store as two 32-bit halves for compatibility (safe for offsets up to 2^53)
-      bd.setUint32(off, v & 0xFFFFFFFF, Endian.little);
-      bd.setUint32(off + 4, (v >> 32) & 0xFFFFFFFF, Endian.little);
+      // Store as two 32-bit halves without >> 32 (unsafe on dart2js/Web)
+      final lo = v & 0xFFFFFFFF;
+      final hi = (v - lo) ~/ 0x100000000;
+      bd.setUint32(off, lo, Endian.little);
+      bd.setUint32(off + 4, hi, Endian.little);
       off += 8;
     }
 
@@ -90,7 +92,7 @@ class BTreeNode {
     for (int i = 0; i < valCount; i++) {
       final lo = bd.getUint32(off, Endian.little);
       final hi = bd.getUint32(off + 4, Endian.little);
-      values[i] = lo | (hi << 32);
+      values[i] = hi * 0x100000000 + lo;
       off += 8;
     }
 

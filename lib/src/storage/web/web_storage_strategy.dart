@@ -47,7 +47,9 @@ class WebStorageStrategy implements StorageStrategy {
 
   @override
   Future<void> truncate(int size) async {
+    if (size < 0) size = 0;
     if (size >= _usedSize) return;
+    final oldUsed = _usedSize;
     _usedSize = size;
     // BUG FIX: Reclaim backing-buffer memory on significant size reduction
     // (e.g. after compact()). On web the "file" is entirely in RAM, so
@@ -56,6 +58,9 @@ class WebStorageStrategy implements StorageStrategy {
       final shrunk = Uint8List(size);
       if (size > 0) shrunk.setRange(0, size, _data);
       _data = shrunk;
+    } else {
+      // Zero the truncated tail so subsequent growth cannot resurrect stale bytes.
+      _data.fillRange(size, oldUsed, 0);
     }
   }
 

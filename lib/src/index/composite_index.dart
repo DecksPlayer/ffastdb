@@ -58,7 +58,11 @@ class CompositeIndex extends SecondaryIndex {
       } else if (v is int) {
         sb.write('I$v;');
       } else if (v is double) {
-        sb.write('D$v;');
+        if (v.isFinite && v == v.truncateToDouble()) {
+          sb.write('I${v.toInt()};');
+        } else {
+          sb.write('D$v;');
+        }
       } else if (v is bool) {
         sb.write(v ? 'T;' : 'F;');
       } else if (v is DateTime) {

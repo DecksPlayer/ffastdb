@@ -176,7 +176,14 @@ class EncryptedStorageStrategy implements StorageStrategy {
       throw StateError('Unsupported encrypted storage version $version.');
     }
     final kdf = head[9];
+    if (kdf != _kdfPbkdf2 && kdf != _kdfRaw) {
+      throw StateError('EncryptedStorageStrategy: unsupported KDF $kdf.');
+    }
     final iterations = _bd(head).getUint32(12, Endian.little);
+    if (kdf == _kdfPbkdf2 && (iterations < 1 || iterations > 10000000)) {
+      throw StateError(
+          'EncryptedStorageStrategy: invalid PBKDF2 iteration count $iterations.');
+    }
     final salt = Uint8List.fromList(head.sublist(16, 32));
     if (kdf == _kdfPbkdf2 && _password == null) {
       throw StateError('This database is protected by a password; open it '
@@ -254,11 +261,10 @@ class EncryptedStorageStrategy implements StorageStrategy {
   Uint8List _open(int index, Uint8List phys, int at) {
     final sector = Uint8List.sublistView(phys, at, at + _phys);
     final expected = _tag(index, sector);
-    for (int i = 0; i < _tagLen; i++) {
-      if (sector[_nonceLen + _sector + i] != expected[i]) {
-        throw StateError('EncryptedStorageStrategy: authentication failed for '
-            'sector $index (corrupted or tampered file).');
-      }
+    if (!_equalBytes(
+        Uint8List.sublistView(sector, _nonceLen + _sector, _phys), expected)) {
+      throw StateError('EncryptedStorageStrategy: authentication failed for '
+          'sector $index (corrupted or tampered file).');
     }
     final plain = Uint8List.fromList(
         Uint8List.sublistView(sector, _nonceLen, _nonceLen + _sector));
@@ -354,6 +360,7 @@ class EncryptedStorageStrategy implements StorageStrategy {
     }
 
     final out = Uint8List((last - start + 1) * _phys);
+    final sealed = <(int, Uint8List)>[];
     for (int s = start; s <= last; s++) {
       final plain = existing[s] != null
           ? Uint8List.fromList(existing[s]!)
@@ -365,9 +372,14 @@ class EncryptedStorageStrategy implements StorageStrategy {
         plain.setRange(from, to, data, sStart + from - offset);
       }
       _seal(s, plain, out, (s - start) * _phys);
-      _remember(s, plain);
+      sealed.add((s, plain));
     }
     await _base.write(_headerSize + start * _phys, out);
+    // Populate plaintext cache only AFTER _base.write succeeds so a failed
+    // write (e.g. ENOSPC) never leaves uncommitted plaintext in RAM.
+    for (final (s, plain) in sealed) {
+      _remember(s, plain);
+    }
     if (end > _logicalSize) {
       _logicalSize = end;
       await _writeHeader();
@@ -389,12 +401,36 @@ class EncryptedStorageStrategy implements StorageStrategy {
       plain.fillRange(size % _sector, _sector, 0);
       final out = Uint8List(_phys);
       _seal(s, plain, out, 0);
-      _remember(s, plain);
       await _base.write(_headerSize + s * _phys, out);
+      _remember(s, plain);
     }
-    await _base.truncate(_headerSize + newCount * _phys);
+    // Persist the smaller _logicalSize in the header BEFORE truncating _base:
+    // if a crash occurs in between, trailing physical bytes are harmless,
+    // whereas truncating first leaves _logicalSize > EOF and bricks the DB.
     _logicalSize = size;
     await _writeHeader();
+    await _base.truncate(_headerSize + newCount * _phys);
+  }
+
+  /// Invalidates the plaintext sector cache and reloads [_logicalSize] from
+  /// the underlying storage header. Must be called after rolling back a
+  /// wrapped [WalStorageStrategy] transaction.
+  Future<void> reloadState() async {
+    _cache.clear();
+    if (_legacy) return;
+    final baseSize = await _base.size;
+    if (baseSize < _headerSize) {
+      _logicalSize = 0;
+      return;
+    }
+    final head = await _base.read(0, _headerSize);
+    if (head.length < _headerSize) {
+      _logicalSize = 0;
+      return;
+    }
+    final bd = _bd(head);
+    _logicalSize = bd.getUint32(36, Endian.little) * 0x100000000 +
+        bd.getUint32(32, Endian.little);
   }
 
   @override

@@ -99,7 +99,10 @@ class SortedIndex implements SecondaryIndex {
   /// excluded from range/sorted queries rather than causing comparison errors.
   @override
   void add(int docId, dynamic fieldValue) {
-    if (fieldValue == null) return;
+    if (fieldValue == null) {
+      removeById(docId);
+      return;
+    }
 
     // Idempotency: re-adding a docId under a different value first removes
     // the stale entry — add() is safe without a prior remove().
@@ -131,11 +134,36 @@ class SortedIndex implements SecondaryIndex {
   void addAll(Map<int, dynamic> entries) {
     if (entries.isEmpty) return;
 
+    // Detect any docIds already present so we don't leave ghost/duplicate
+    // entries in _docIds/_keys.
+    Set<int>? toReplace;
     final valid = <MapEntry<int, dynamic>>[];
     for (final e in entries.entries) {
+      if (_reverse.containsKey(e.key)) {
+        (toReplace ??= <int>{}).add(e.key);
+      }
       if (e.value != null) {
         _reverse[e.key] = e.value;
         valid.add(e);
+      } else {
+        _reverse.remove(e.key);
+      }
+    }
+
+    if (toReplace != null && _length > 0) {
+      int write = 0;
+      for (int read = 0; read < _length; read++) {
+        if (!toReplace.contains(_docIds[read])) {
+          if (write != read) {
+            _docIds[write] = _docIds[read];
+            _keys[write] = _keys[read];
+          }
+          write++;
+        }
+      }
+      if (write < _length) {
+        _keys.fillRange(write, _length, null);
+        _length = write;
       }
     }
 
@@ -226,12 +254,16 @@ class SortedIndex implements SecondaryIndex {
 
   @override
   void clear() {
+    if (_length > 0) {
+      _keys.fillRange(0, _length, null);
+    }
     _length = 0;
     _reverse.clear();
   }
 
   @override
   List<int> lookup(dynamic value) {
+    if (value == null) return const [];
     int start = _lowerBound(value);
     int end = _upperBound(value);
     // MUST return a copy (like range()/greaterThan()/lessThan() do): a
@@ -242,6 +274,7 @@ class SortedIndex implements SecondaryIndex {
 
   @override
   int lookupCount(dynamic value) {
+    if (value == null) return 0;
     int start = _lowerBound(value);
     int end = _upperBound(value);
     return end - start;

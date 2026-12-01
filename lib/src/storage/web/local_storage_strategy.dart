@@ -41,6 +41,12 @@ class LocalStorageStrategy extends WebStorageStrategy {
   }
 
   @override
+  Future<void> truncate(int size) async {
+    await super.truncate(size);
+    _dirty = true;
+  }
+
+  @override
   Future<void> open() async {
     try {
       final stored = web.window.localStorage.getItem(_lsKey);

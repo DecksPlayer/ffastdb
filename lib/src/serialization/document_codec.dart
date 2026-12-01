@@ -278,14 +278,24 @@ class _Reader {
   final Uint8List _buf;
   final ByteData _bd;
   int _pos;
+  int _depth = 0;
+  static const int _maxDepth = 256;
 
   _Reader(this._buf, this._pos) : _bd = ByteData.sublistView(_buf);
+
+  void _require(int n) {
+    if (_pos + n > _buf.length) {
+      throw const FormatException('Truncated payload');
+    }
+  }
 
   int varint() {
     int result = 0;
     int shift = 0;
     while (true) {
+      _require(1);
       final b = _buf[_pos++];
+      if (shift == 28 && b > 0x0F) throw const FormatException('Corrupt varint');
       result |= (b & 0x7F) << shift;
       if (b < 0x80) return result;
       shift += 7;
@@ -303,6 +313,7 @@ class _Reader {
   }
 
   int int64() {
+    _require(8);
     final lo = _bd.getUint32(_pos, Endian.little);
     final hi = _bd.getInt32(_pos + 4, Endian.little);
     _pos += 8;
@@ -310,6 +321,7 @@ class _Reader {
   }
 
   dynamic value() {
+    _require(1);
     final tag = _buf[_pos++];
     switch (tag) {
       case DocumentCodec._tNull:
@@ -319,15 +331,18 @@ class _Reader {
       case DocumentCodec._tTrue:
         return true;
       case DocumentCodec._tInt8:
+        _require(1);
         final b = _buf[_pos++];
         return b >= 0x80 ? b - 0x100 : b;
       case DocumentCodec._tInt32:
+        _require(4);
         final v = _bd.getInt32(_pos, Endian.little);
         _pos += 4;
         return v;
       case DocumentCodec._tInt64:
         return int64();
       case DocumentCodec._tFloat64:
+        _require(8);
         final v = _bd.getFloat64(_pos, Endian.little);
         _pos += 8;
         return v;
@@ -335,19 +350,37 @@ class _Reader {
         return string();
       case DocumentCodec._tList:
         final n = varint();
-        final list = List<dynamic>.filled(n, null, growable: true);
-        for (int i = 0; i < n; i++) {
-          list[i] = value();
+        if (n > _buf.length - _pos) throw const FormatException('Truncated list');
+        if (++_depth > _maxDepth) {
+          throw const FormatException('Maximum nesting depth exceeded');
         }
-        return list;
+        try {
+          final list = List<dynamic>.filled(n, null, growable: true);
+          for (int i = 0; i < n; i++) {
+            list[i] = value();
+          }
+          return list;
+        } finally {
+          _depth--;
+        }
       case DocumentCodec._tMap:
         final n = varint();
-        final map = <String, dynamic>{};
-        for (int i = 0; i < n; i++) {
-          final key = string();
-          map[key] = value();
+        if (n > (_buf.length - _pos) ~/ 2) {
+          throw const FormatException('Truncated map');
         }
-        return map;
+        if (++_depth > _maxDepth) {
+          throw const FormatException('Maximum nesting depth exceeded');
+        }
+        try {
+          final map = <String, dynamic>{};
+          for (int i = 0; i < n; i++) {
+            final key = string();
+            map[key] = value();
+          }
+          return map;
+        } finally {
+          _depth--;
+        }
       case DocumentCodec._tDateTime:
         return DateTime.fromMicrosecondsSinceEpoch(int64(), isUtc: true);
       case DocumentCodec._tBytes:

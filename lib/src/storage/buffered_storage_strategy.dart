@@ -48,12 +48,28 @@ class BufferedStorageStrategy implements StorageStrategy {
 
   @override
   Future<Uint8List> read(int offset, int sz) async {
-    // Check shadow first (uncommitted writes are visible immediately)
-    final shadow = _writeShadow[offset];
-    if (shadow != null && shadow.length >= sz) {
-      return Uint8List.fromList(shadow.sublist(0, sz));
+    if (sz <= 0) return Uint8List(0);
+    if (_pendingWrites.isEmpty) return _inner.read(offset, sz);
+
+    // Overlay all pending writes intersecting [offset, offset + sz) in seq
+    // order so partial, larger, or overlapping uncommitted writes are visible.
+    final base = await _inner.read(offset, sz);
+    final result = Uint8List(sz);
+    final baseLen = base.length < sz ? base.length : sz;
+    if (baseLen > 0) result.setRange(0, baseLen, base);
+    final readEnd = offset + sz;
+    for (final e in _pendingWrites) {
+      final entryEnd = e.offset + e.data.length;
+      if (entryEnd <= offset || e.offset >= readEnd) continue;
+      final srcStart = offset > e.offset ? offset - e.offset : 0;
+      final dstStart = e.offset > offset ? e.offset - offset : 0;
+      var copyLen = e.data.length - srcStart;
+      if (copyLen > sz - dstStart) copyLen = sz - dstStart;
+      if (copyLen > 0) {
+        result.setRange(dstStart, dstStart + copyLen, e.data, srcStart);
+      }
     }
-    return _inner.read(offset, sz);
+    return result;
   }
 
   /// Buffers a write. Actual disk I/O is deferred until [commit()].
@@ -161,13 +177,38 @@ class BufferedStorageStrategy implements StorageStrategy {
     _pendingWrites.clear();
     _writeShadow.clear();
     _pendingSize = 0;
+    _shadowSize = 0;
   }
 
   @override
   Future<void> flush() => commit();
 
   @override
-  Future<void> truncate(int size) => _inner.truncate(size);
+  Future<void> truncate(int size) async {
+    if (size < 0) size = 0;
+    // Discard or clip pending writes beyond the new truncated size so a
+    // subsequent commit() cannot resurrect truncated data.
+    final kept = <_WalEntry>[];
+    int newPendingSize = 0;
+    for (final e in _pendingWrites) {
+      if (e.offset >= size) continue;
+      if (e.offset + e.data.length > size) {
+        final clipped = Uint8List.sublistView(e.data, 0, size - e.offset);
+        kept.add(_WalEntry(e.offset, clipped, e.seq));
+        newPendingSize += clipped.length;
+      } else {
+        kept.add(e);
+        newPendingSize += e.data.length;
+      }
+    }
+    _pendingWrites
+      ..clear()
+      ..addAll(kept);
+    _writeShadow.clear();
+    _pendingSize = newPendingSize;
+    if (_shadowSize > size) _shadowSize = size;
+    await _inner.truncate(size);
+  }
 
   // Disk-backed: no synchronous fast paths.
   @override int? get sizeSync => null;

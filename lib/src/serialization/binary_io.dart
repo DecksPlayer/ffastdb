@@ -47,11 +47,16 @@ class FastBinaryWriter implements BinaryWriter {
     _builder.add(value);
   }
 
+  static const bool _isWeb = identical(0, 0.0);
+  static const int _maxSafeInt = 9007199254740991; // 2^53 - 1
+
   @override
   void writeDynamic(dynamic value) {
     if (value == null) {
       writeUint8(_typeNull);
-    } else if (value is int) {
+    } else if (value is int &&
+        value.isFinite &&
+        (!_isWeb || (value <= _maxSafeInt && value >= -_maxSafeInt))) {
       writeUint8(_typeInt);
       // ByteData.setInt64 is not supported by dart2js (Flutter Web).
       // Split into two 32-bit writes; maintains the same little-endian byte layout.
@@ -62,10 +67,10 @@ class FastBinaryWriter implements BinaryWriter {
       bd.setInt32(0, lo, Endian.little);
       bd.setInt32(4, hi, Endian.little);
       _builder.add(bd.buffer.asUint8List());
-    } else if (value is double) {
+    } else if (value is num) {
       writeUint8(_typeDouble);
       final bd = ByteData(8);
-      bd.setFloat64(0, value, Endian.little);
+      bd.setFloat64(0, value.toDouble(), Endian.little);
       _builder.add(bd.buffer.asUint8List());
     } else if (value is String) {
       writeUint8(_typeString);
@@ -73,6 +78,10 @@ class FastBinaryWriter implements BinaryWriter {
     } else if (value is bool) {
       writeUint8(_typeBool);
       writeUint8(value ? 1 : 0);
+    } else if (value is Uint8List) {
+      // Must appear BEFORE `value is List` because Uint8List implements List<int>.
+      writeUint8(_typeByteList);
+      writeByteList(value);
     } else if (value is List) {
       writeUint8(_typeList);
       writeUint32(value.length);
@@ -98,9 +107,6 @@ class FastBinaryWriter implements BinaryWriter {
       bd.setInt32(0, lo, Endian.little);
       bd.setInt32(4, hi, Endian.little);
       _builder.add(bd.buffer.asUint8List());
-    } else if (value is Uint8List) {
-      writeUint8(_typeByteList);
-      writeByteList(value);
     } else {
       // Try Firebase duck-typing before giving up.
       // 1) Timestamp → DateTime
@@ -143,8 +149,21 @@ class FastBinaryWriter implements BinaryWriter {
 class FastBinaryReader implements BinaryReader {
   final Uint8List _data;
   int _offset = 0;
+  int _depth = 0;
+  static const int _maxDepth = 256;
 
   FastBinaryReader(this._data);
+
+  T _readWithDepth<T>(T Function() fn) {
+    if (++_depth > _maxDepth) {
+      throw const FormatException('FastBinaryReader: maximum nesting depth exceeded');
+    }
+    try {
+      return fn();
+    } finally {
+      _depth--;
+    }
+  }
 
   @override
   int readUint8() => _data[_offset++];
@@ -215,16 +234,24 @@ class FastBinaryReader implements BinaryReader {
       case _typeBool: return readUint8() == 1;
       case _typeList:
         final len = readUint32();
-        return List.generate(len, (_) => readDynamic());
+        if (len > _data.length - _offset) {
+          throw const FormatException('FastBinaryReader: truncated list');
+        }
+        return _readWithDepth(() => List.generate(len, (_) => readDynamic()));
       case _typeMap:
         final len = readUint32();
-        final map = <dynamic, dynamic>{};
-        for (var i = 0; i < len; i++) {
-          final k = readDynamic();
-          final v = readDynamic();
-          map[k] = v;
+        if (len > (_data.length - _offset) ~/ 2) {
+          throw const FormatException('FastBinaryReader: truncated map');
         }
-        return map;
+        return _readWithDepth(() {
+          final map = <dynamic, dynamic>{};
+          for (var i = 0; i < len; i++) {
+            final k = readDynamic();
+            final v = readDynamic();
+            map[k] = v;
+          }
+          return map;
+        });
       case _typeDateTime:
         final bdDt = ByteData(8);
         for (int i = 0; i < 8; i++) {

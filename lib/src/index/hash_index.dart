@@ -25,6 +25,7 @@ class HashIndex implements SecondaryIndex {
   /// Reverse map: docId → fieldValue for O(1) removeById.
   final Map<int, dynamic> _reverse = {};
   int _size = 0;
+  int _distinctCount = 0;
   List<int>? _allCache;
 
   HashIndex(this.fieldName) {
@@ -79,7 +80,10 @@ class HashIndex implements SecondaryIndex {
   /// forcing every query to handle a null bucket.
   @override
   void add(int docId, dynamic fieldValue) {
-    if (fieldValue == null) return;
+    if (fieldValue == null) {
+      removeById(docId);
+      return;
+    }
 
     // Idempotency: if this docId is already indexed under a DIFFERENT value,
     // remove the stale entry first — add() is safe without a prior remove().
@@ -111,10 +115,12 @@ class HashIndex implements SecondaryIndex {
     bucket.add(_HashEntry(fieldValue, [docId]));
     _reverse[docId] = fieldValue;
     _size++;
+    _distinctCount++;
     _allCache = null;
-    
-    // Auto-resize if load factor > 0.75
-    if (_size > _bucketCount * 0.75) {
+
+    // Auto-resize based on distinct key count (not total docs) so low-cardinality
+    // fields with 1M docs across 3 statuses don't allocate millions of empty buckets.
+    if (_distinctCount > _bucketCount * 0.75) {
       _resize();
     }
   }
@@ -143,6 +149,7 @@ class HashIndex implements SecondaryIndex {
           _allCache = null;
           if (entry.docIds.isEmpty) {
             bucket.removeAt(i);
+            _distinctCount--;
           }
         }
         return;
@@ -161,6 +168,7 @@ class HashIndex implements SecondaryIndex {
     _buckets = List.generate(_bucketCount, (_) => <_HashEntry>[]);
     _reverse.clear();
     _size = 0;
+    _distinctCount = 0;
     _allCache = null;
   }
 
@@ -277,21 +285,45 @@ class HashIndex implements SecondaryIndex {
     return result;
   }
 
+  static int _typeRank(dynamic v) {
+    if (v is num) return 0;
+    if (v is String) return 1;
+    if (v is bool) return 2;
+    if (v is DateTime) return 3;
+    return 4;
+  }
+
+  static int _compareKeys(dynamic a, dynamic b) {
+    if (identical(a, b)) return 0;
+    if (a is num && b is num) return a.compareTo(b);
+    if (a is String && b is String) return a.compareTo(b);
+    if (a is bool && b is bool) return a == b ? 0 : (a ? 1 : -1);
+    if (a is DateTime && b is DateTime) {
+      return a.microsecondsSinceEpoch.compareTo(b.microsecondsSinceEpoch);
+    }
+    final ra = _typeRank(a);
+    final rb = _typeRank(b);
+    if (ra != rb) return ra.compareTo(rb);
+    if (a is Comparable && b is Comparable) {
+      try {
+        return a.compareTo(b);
+      } catch (_) {}
+    }
+    return a.toString().compareTo(b.toString());
+  }
+
   @override
   List<MapEntry<dynamic, List<int>>> sorted({bool descending = false}) {
     final entries = <MapEntry<dynamic, List<int>>>[];
     for (final bucket in _buckets) {
       for (final entry in bucket) {
-        entries.add(MapEntry(entry.value, entry.docIds));
+        entries.add(MapEntry(entry.value, List<int>.of(entry.docIds)));
       }
     }
-    try {
-      entries.sort((a, b) {
-        final ca = a.key as Comparable;
-        final cb = b.key as Comparable;
-        return descending ? cb.compareTo(ca) : ca.compareTo(cb);
-      });
-    } catch (_) {}
+    entries.sort((a, b) {
+      final c = _compareKeys(a.key, b.key);
+      return descending ? -c : c;
+    });
     return entries;
   }
 
@@ -445,6 +477,7 @@ class HashIndex implements SecondaryIndex {
         final hashCode = index._hash(value);
         final bucketIdx = hashCode & (index._bucketCount - 1);
         index._buckets[bucketIdx].add(_HashEntry(value, ids));
+        index._distinctCount++;
         for (final id in ids) {
           index._reverse[id] = value;
         }

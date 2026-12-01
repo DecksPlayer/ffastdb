@@ -292,7 +292,7 @@ class QueryBuilder {
       try {
         final ids = await _findIds();
         if (ids.isEmpty) return null;
-        return _fetchById(ids.first);
+        return await _fetchById(ids.first);
       } finally {
         _limit = savedLimit;
       }
@@ -412,6 +412,7 @@ class QueryBuilder {
 
   Future<List<int>> _findIds() async {
     if (FastDB.debugQueryPlan) {
+      // ignore: avoid_print
       print('[ffastdb] QueryPlan:\n${explain()}');
     }
 
@@ -430,6 +431,10 @@ class QueryBuilder {
       if (group.length == 1) {
         final cond = group[0];
         if (cond is _TrueCondition && cond.field == _sortField) {
+          if (cond.negated) {
+            if (cacheKey != null) _queryCache.set(cacheKey, const []);
+            return const [];
+          }
           final index = _indexes[_sortField!];
           if (index is SortedIndex) {
             // Return sorted IDs directly from the SortedIndex — only the
@@ -730,19 +735,15 @@ class QueryBuilder {
   /// Automatically falls back to FTS index for string-based queries if no
   /// primary index is available for the field.
   SecondaryIndex? _getIndexForField(String field, _Condition cond) {
-    // 1. FTS operator ALWAYS uses FTS index
+    // 1. FTS operator ALWAYS uses FTS index.
+    // Do NOT route contains/startsWith/equals to FtsIndex — FTS uses
+    // unordered, case-insensitive, 2+-char token semantics that contradict
+    // exact string predicates.
     if (cond is _FtsCondition) {
       return _indexes['_fts_$field'];
     }
 
-    // 2. Contains operator prefers FTS index (much faster, multi-word support)
-    if (cond is _ContainsCondition) {
-      final ftsIdx = _indexes['_fts_$field'];
-      if (ftsIdx != null) return ftsIdx;
-    }
-
-    // 3. Direct match (HashIndex, SortedIndex, etc.)
-    // For startsWith, we prefer SortedIndex if available for literal prefix match.
+    // 2. Direct match (HashIndex, SortedIndex, BitmaskIndex, etc.)
     final direct = _indexes[field];
     if (direct != null) {
       // Capability check: only SortedIndex can answer range queries — a
@@ -750,11 +751,6 @@ class QueryBuilder {
       // to produce silently WRONG empty results. Fall through to full-scan.
       if (cond is _RangeCondition && direct is! SortedIndex) return null;
       return direct;
-    }
-
-    // 4. Fallback to FTS for startsWith/equals if no direct index exists
-    if (cond is _StartsWithCondition || cond is _EqualsCondition) {
-      return _indexes['_fts_$field'];
     }
 
     return null;
@@ -775,12 +771,13 @@ class QueryBuilder {
             final va = idx.valueOf(a);
             final vb = idx.valueOf(b);
             if (va == null && vb == null) return 0;
-            if (va == null) return 1; // docs without the field, last
+            if (va == null) return 1; // docs without the field, ALWAYS last
             if (vb == null) return -1;
-            return _compareValues(va, vb);
+            final c = _compareValues(va, vb);
+            return _sortDesc ? -c : c;
           }
 
-          ids.sort(_sortDesc ? (a, b) => cmp(b, a) : cmp);
+          ids.sort(cmp);
           return _paginate(ids);
         }
 
@@ -1018,12 +1015,14 @@ dynamic _extractQueryField(Map<dynamic, dynamic> doc, String fieldPath) {
   return current;
 }
 
+final RegExp _scanTokenSplit = RegExp(r'[^\p{L}\p{N}_]+', unicode: true);
+
 /// FTS-consistent tokenization (mirrors FtsIndex): lowercase, split on
-/// non-alphanumeric, keep tokens of length >= 2.
+/// non-alphanumeric (Unicode-aware), keep tokens of length >= 2.
 List<String> _tokenizeForScan(String text) {
   return text
       .toLowerCase()
-      .split(RegExp(r'[^\w]+'))
+      .split(_scanTokenSplit)
       .where((t) => t.isNotEmpty && t.length >= 2)
       .toList();
 }
@@ -1239,8 +1238,10 @@ class _FtsCondition implements _Condition {
   @override
   bool matchesValue(dynamic value) {
     if (value is! String) return false;
+    final qTokens = _tokenizeForScan(query);
+    if (qTokens.isEmpty) return false;
     final docTokens = _tokenizeForScan(value).toSet();
-    return _tokenizeForScan(query).every(docTokens.contains);
+    return qTokens.every(docTokens.contains);
   }
 
   @override

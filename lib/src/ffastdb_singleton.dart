@@ -38,8 +38,8 @@ class FFastDbSingleton {
 
   FastDB? _db;
 
-  /// Whether the database has been opened via [init].
-  bool get isOpen => _db != null;
+  /// Whether the database has been opened via [init] and is still open.
+  bool get isOpen => _db != null && _db!.isOpen;
 
   /// Opens (or creates) the named database.
   ///
@@ -85,9 +85,9 @@ class FFastDbSingleton {
   ///
   /// Throws [StateError] if [init] has not been called yet.
   FastDB get db {
-    if (_db == null) {
+    if (_db == null || !_db!.isOpen) {
       throw StateError(
-        'FFastDB is not initialized. '
+        'FFastDB is not initialized or has been closed. '
         'Call `await ffastdb.init(name, directory: path)` before accessing ffastdb.db.',
       );
     }

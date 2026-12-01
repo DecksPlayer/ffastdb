@@ -54,6 +54,15 @@ class IndexedDbStorageStrategy implements StorageStrategy {
   /// Dirty chunks are never evicted from [_chunks] until after flush commits.
   final Set<int> _dirtyChunks = {};
 
+  /// Per-chunk write generation counter so [flush] never clears a dirty
+  /// marker for a chunk that was modified again while a flush was in-flight.
+  final Map<int, int> _chunkGen = {};
+  int _genCounter = 0;
+
+  /// True when [_usedSize] changed (e.g. via [truncate]) even if [_dirtyChunks]
+  /// is empty, ensuring [flush] still updates `_meta` and deletes orphan chunks.
+  bool _metaDirty = false;
+
   /// Number of chunk keys persisted in IndexedDB after the last flush.
   /// Used to delete orphan chunks after [truncate] / compact.
   int _persistedChunkCount = 0;
@@ -140,8 +149,35 @@ class IndexedDbStorageStrategy implements StorageStrategy {
 
   // ── Write ────────────────────────────────────────────────────────────────
 
+  /// Returns true if writing [data] at [offset] requires loading at least one
+  /// existing persisted chunk from IndexedDB before modifying it (partial write
+  /// to an unloaded/evicted chunk — otherwise `_getOrCreateChunk` would zero it).
+  (int, int)? _missingPartialChunks(int offset, int length) {
+    if (length == 0 || _persistedChunkCount == 0) return null;
+    final firstChunk = offset ~/ _chunkSize;
+    final lastChunk = (offset + length - 1) ~/ _chunkSize;
+    int? minMissing;
+    int? maxMissing;
+    for (int ci = firstChunk; ci <= lastChunk && ci < _persistedChunkCount; ci++) {
+      if (_chunks.containsKey(ci)) continue;
+      final chunkStart = ci * _chunkSize;
+      final chunkEnd = chunkStart + _chunkSize;
+      final fullyOverwritten = offset <= chunkStart && (offset + length) >= chunkEnd;
+      if (!fullyOverwritten) {
+        minMissing ??= ci;
+        maxMissing = ci;
+      }
+    }
+    return minMissing != null ? (minMissing, maxMissing!) : null;
+  }
+
   @override
   Future<void> write(int offset, Uint8List data) async {
+    if (data.isEmpty) return;
+    final missing = _missingPartialChunks(offset, data.length);
+    if (missing != null && _database != null) {
+      await _loadChunksFromIdb(missing.$1, missing.$2);
+    }
     _writeInternal(offset, data);
   }
 
@@ -164,6 +200,7 @@ class IndexedDbStorageStrategy implements StorageStrategy {
       final chunk = _getOrCreateChunk(ci);
       chunk.setRange(chunkOff, chunkOff + n, data, dataOff);
       _dirtyChunks.add(ci);
+      _chunkGen[ci] = ++_genCounter;
 
       cur += n;
       dataOff += n;
@@ -176,23 +213,27 @@ class IndexedDbStorageStrategy implements StorageStrategy {
   @override
   Future<void> flush() async {
     if (_database == null) return;
-    if (_dirtyChunks.isEmpty && !_migrateLegacy) return;
+    if (_dirtyChunks.isEmpty && !_metaDirty && !_migrateLegacy) return;
 
     final completer = Completer<void>();
     final txn = _database!.transaction(_storeName.toJS, 'readwrite');
     final store = txn.objectStore(_storeName);
 
-    // Snapshot the dirty set for this transaction. New dirty markers added
-    // while the IDB transaction is in-flight must survive for the next flush.
-    final flushedChunks = Set<int>.of(_dirtyChunks);
+    // Snapshot dirty chunks and their write generation for this transaction.
+    // Chunks modified while the IDB transaction is in-flight will have a newer
+    // generation and will survive for the next flush.
+    final snappedGens = <int, int>{
+      for (final ci in _dirtyChunks) ci: _chunkGen[ci] ?? 0,
+    };
+    final snappedUsedSize = _usedSize;
 
-    for (final ci in flushedChunks) {
+    for (final ci in snappedGens.keys) {
       final chunk = _chunks[ci];
       if (chunk == null) continue;
 
       final start = ci * _chunkSize;
-      if (start >= _usedSize) continue;
-      final end = min(start + _chunkSize, _usedSize);
+      if (start >= snappedUsedSize) continue;
+      final end = min(start + _chunkSize, snappedUsedSize);
 
       // Write only the used portion of this chunk.
       final slice = (end - start) < chunk.length
@@ -203,14 +244,14 @@ class IndexedDbStorageStrategy implements StorageStrategy {
 
     // Delete orphan chunks beyond the current usedSize (after truncate/compact).
     final currentChunkCount =
-        _usedSize == 0 ? 0 : (_usedSize + _chunkSize - 1) ~/ _chunkSize;
+        snappedUsedSize == 0 ? 0 : (snappedUsedSize + _chunkSize - 1) ~/ _chunkSize;
     for (int i = currentChunkCount; i < _persistedChunkCount; i++) {
       store.delete('${_dataKey}_c$i'.toJS);
     }
 
     // Persist metadata (usedSize as 4-byte LE).
     final metaBytes = Uint8List(4);
-    _writeUint32(metaBytes, 0, _usedSize);
+    _writeUint32(metaBytes, 0, snappedUsedSize);
     store.put(metaBytes.toJS as JSAny, '${_dataKey}_meta'.toJS);
 
     // Delete legacy key on first migration flush.
@@ -220,14 +261,27 @@ class IndexedDbStorageStrategy implements StorageStrategy {
     }
 
     txn.oncomplete = ((web.Event e) {
-      // Clear dirty markers only after the transaction actually commits.
-      // Markers added while in-flight survive for the next flush().
-      _dirtyChunks.removeAll(flushedChunks);
+      for (final entry in snappedGens.entries) {
+        if (_chunkGen[entry.key] == entry.value) {
+          _dirtyChunks.remove(entry.key);
+        }
+      }
+      if (_usedSize == snappedUsedSize) {
+        _metaDirty = false;
+      }
       _persistedChunkCount = currentChunkCount;
-      completer.complete();
+      if (!completer.isCompleted) completer.complete();
     }).toJS;
-    txn.onerror = ((web.Event e) =>
-        completer.completeError('Failed to flush chunks to IndexedDB')).toJS;
+    txn.onerror = ((web.Event e) {
+      if (!completer.isCompleted) {
+        completer.completeError('Failed to flush chunks to IndexedDB');
+      }
+    }).toJS;
+    txn.onabort = ((web.Event e) {
+      if (!completer.isCompleted) {
+        completer.completeError('IndexedDB flush transaction aborted');
+      }
+    }).toJS;
 
     return completer.future;
   }
@@ -236,8 +290,10 @@ class IndexedDbStorageStrategy implements StorageStrategy {
 
   @override
   Future<void> truncate(int size) async {
+    if (size < 0) size = 0;
     if (size >= _usedSize) return;
     _usedSize = size;
+    _metaDirty = true;
 
     // Remove chunks entirely beyond the new size from both cache and dirty set.
     final maxChunk = size == 0 ? -1 : (size - 1) ~/ _chunkSize;
@@ -245,6 +301,17 @@ class IndexedDbStorageStrategy implements StorageStrategy {
     final toEvict = _chunks.keys.where((c) => c > maxChunk).toList();
     for (final c in toEvict) {
       _chunks.remove(c);
+      _chunkGen.remove(c);
+    }
+    // Zero any trailing bytes inside the last kept chunk so subsequent growth
+    // cannot resurrect stale data.
+    if (maxChunk >= 0 && size % _chunkSize != 0) {
+      final last = _chunks[maxChunk];
+      if (last != null) {
+        last.fillRange(size % _chunkSize, _chunkSize, 0);
+        _dirtyChunks.add(maxChunk);
+        _chunkGen[maxChunk] = ++_genCounter;
+      }
     }
     // Orphan chunk deletion in IndexedDB happens in flush().
   }
@@ -272,6 +339,9 @@ class IndexedDbStorageStrategy implements StorageStrategy {
 
   @override
   bool writeSync(int offset, Uint8List data) {
+    // If any target chunk is persisted in IDB, not cached in RAM, and only
+    // partially overwritten, fall back to async write() so it loads first.
+    if (_missingPartialChunks(offset, data.length) != null) return false;
     _writeInternal(offset, data);
     return true;
   }
@@ -362,6 +432,9 @@ class IndexedDbStorageStrategy implements StorageStrategy {
     for (final idx in toLoad) {
       final req = store.get('${_dataKey}_c$idx'.toJS);
       req.onsuccess = ((web.Event e) {
+        // Do not clobber a chunk that was written concurrently while this
+        // readonly IDB fetch was in-flight.
+        if (_chunks.containsKey(idx)) return;
         final r = req.result;
         final chunk = Uint8List(_chunkSize);
         if (r != null) {
@@ -370,7 +443,6 @@ class IndexedDbStorageStrategy implements StorageStrategy {
         }
         // Add as most recently used, without triggering eviction yet — all
         // loaded chunks must survive until the transaction completes.
-        _chunks.remove(idx);
         _chunks[idx] = chunk;
       }).toJS;
     }
@@ -378,11 +450,20 @@ class IndexedDbStorageStrategy implements StorageStrategy {
     txn.oncomplete = ((web.Event e) {
       // Single eviction pass after all chunks are loaded.
       _evictCleanChunks();
-      completer.complete();
+      if (!completer.isCompleted) completer.complete();
     }).toJS;
-    txn.onerror = ((web.Event e) => completer.completeError(
-        StateError(
-            'IndexedDbStorageStrategy: failed to load chunks $toLoad'))).toJS;
+    txn.onerror = ((web.Event e) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+            StateError('IndexedDbStorageStrategy: failed to load chunks $toLoad'));
+      }
+    }).toJS;
+    txn.onabort = ((web.Event e) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+            StateError('IndexedDbStorageStrategy: aborted loading chunks $toLoad'));
+      }
+    }).toJS;
 
     return completer.future;
   }
