@@ -1,9 +1,10 @@
-# FFastDB 🚀 `v0.3.5`
+# FFastDB 🚀 `v1.0.1`
 
 A fast, crash-safe, pure-Dart NoSQL database for Flutter & server-side Dart.
 
 [![pub.dev](https://img.shields.io/pub/v/ffastdb)](https://pub.dev/packages/ffastdb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![Donate with PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white)](https://www.paypal.com/paypalme/gonojuarez)
 
 ---
 
@@ -34,7 +35,7 @@ JSON export/import, schema migrations and a compact binary document format.
 
 ```yaml
 dependencies:
-  ffastdb: ^0.3.5
+  ffastdb: ^1.0.1
 ```
 
 ### Open a database (Flutter — mobile, desktop, web, WASM)
@@ -458,6 +459,16 @@ For `openDatabase('users', directory: '/data')`:
 
 ---
 
+## Support & Funding ❤️
+
+If you find `ffastdb` valuable and want to support its continuous development, maintenance, and optimizations, you can sponsor or buy me a coffee via PayPal:
+
+[![Donate with PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.com/paypalme/gonojuarez)
+
+👉 **[paypal.me/gonojuarez](https://www.paypal.com/paypalme/gonojuarez)**
+
+---
+
 ## License
 
-MIT © 2026
+MIT © 2026 Gonzalo Juarez

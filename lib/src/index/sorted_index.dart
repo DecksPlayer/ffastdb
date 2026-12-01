@@ -280,22 +280,7 @@ class SortedIndex implements SecondaryIndex {
     // 3. String operators
     if (operator == 'startsWith') {
       if (value is! String || value.isEmpty) return all();
-      // O(log n) binary prefix scan.
-      // All strings starting with `prefix` lie in the sorted range
-      // [prefix, nextPrefix), where nextPrefix increments the last code unit
-      // that is NOT 0xFFFF (trailing 0xFFFFs are trimmed first). If the whole
-      // prefix is 0xFFFFs there is no upper bound — scan to the end.
-      final start = _lowerBound(value);
-      int cut = value.length;
-      while (cut > 0 && value.codeUnitAt(cut - 1) == 0xFFFF) cut--;
-      final int end;
-      if (cut == 0) {
-        end = _length;
-      } else {
-        final upperBound = value.substring(0, cut - 1) +
-            String.fromCharCode(value.codeUnitAt(cut - 1) + 1);
-        end = _lowerBound(upperBound);
-      }
+      final (start, end) = _prefixBounds(value);
       if (start >= end) return [];
       return List<int>.from(Uint32List.sublistView(_docIds, start, end));
     }
@@ -312,6 +297,52 @@ class SortedIndex implements SecondaryIndex {
     }
 
     return [];
+  }
+
+  /// O(log n) prefix scan bounds. All strings starting with [prefix] lie in
+  /// the sorted range [prefix, nextPrefix), where nextPrefix increments the
+  /// last code unit that is NOT 0xFFFF (trailing 0xFFFFs are trimmed first).
+  /// If the whole prefix is 0xFFFFs there is no upper bound — scan to the end.
+  (int, int) _prefixBounds(String prefix) {
+    final start = _lowerBound(prefix);
+    int cut = prefix.length;
+    while (cut > 0 && prefix.codeUnitAt(cut - 1) == 0xFFFF) cut--;
+    if (cut == 0) return (start, _length);
+    final upperBound = prefix.substring(0, cut - 1) +
+        String.fromCharCode(prefix.codeUnitAt(cut - 1) + 1);
+    return (start, _lowerBound(upperBound));
+  }
+
+  /// Number of ids [search] returns for [operator] — O(log n), no
+  /// allocation. Used by the query planner for exact selectivity estimates.
+  /// Returns null for operators that are not a contiguous key range
+  /// (`notEquals`, `contains`).
+  int? searchCount(String operator, dynamic value) {
+    final int start;
+    final int end;
+    switch (operator) {
+      case 'equals':
+        return lookupCount(value);
+      case 'greaterThan':
+        (start, end) = (_upperBound(value), _length);
+      case 'greaterOrEqualTo':
+      case 'greaterThanOrEqualTo':
+        (start, end) = (_lowerBound(value), _length);
+      case 'lessThan':
+        (start, end) = (0, _lowerBound(value));
+      case 'lessThanOrEqualTo':
+      case 'lessOrEqualTo':
+        (start, end) = (0, _upperBound(value));
+      case 'between':
+        if (value is! List || value.length < 2) return 0;
+        (start, end) = (_lowerBound(value[0]), _upperBound(value[1]));
+      case 'startsWith':
+        if (value is! String || value.isEmpty) return _length;
+        (start, end) = _prefixBounds(value);
+      default:
+        return null;
+    }
+    return end > start ? end - start : 0;
   }
 
   /// O(log n) pure range query. Returns a new list to prevent index corruption.
@@ -343,6 +374,14 @@ class SortedIndex implements SecondaryIndex {
     if (!descending) return List<int>.from(Uint32List.sublistView(_docIds, 0, _length));
     // descending requires an allocation to reverse
     return Uint32List.sublistView(_docIds, 0, _length).reversed.toList();
+  }
+
+  /// Zero-copy view of all ids in key order (same order as [sortedIds]).
+  /// Aliases the index buffer: consume it synchronously, before any write —
+  /// it lets sort + limit stop after the first hits instead of copying N ids.
+  Iterable<int> idsInOrder({bool descending = false}) {
+    final view = Uint32List.sublistView(_docIds, 0, _length);
+    return descending ? view.reversed : view;
   }
 
   @override

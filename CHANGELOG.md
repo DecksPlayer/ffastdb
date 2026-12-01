@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 1.0.1
+
+### Fixed
+
+- A query matching nothing combined with `sortBy()` returned every document.
+- `sortBy()` on large results dropped the documents without the sort field (now listed last, as for small results).
+
+### Performance
+
+- Multi-condition queries (AND / OR / NOT / `isIn`) 10-1000x faster: exact range estimates, filtering of the remaining candidates instead of evaluating each condition in full, and faster intersections.
+- `sortBy()` + `limit()` stops at the requested page instead of walking the whole index (~18x faster on large results).
+
+## 1.0.0
 
 ### Added
 

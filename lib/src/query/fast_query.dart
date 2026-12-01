@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:typed_data';
 import '../fastdb.dart';
+import '../index/hash_index.dart';
 import '../index/secondary_index.dart';
 import '../index/sorted_index.dart';
 import '../index/composite_index.dart';
@@ -430,9 +432,12 @@ class QueryBuilder {
         if (cond is _TrueCondition && cond.field == _sortField) {
           final index = _indexes[_sortField!];
           if (index is SortedIndex) {
-            // Return all sorted IDs directly from the SortedIndex
-            final sortedAll = index.sortedIds(descending: _sortDesc);
-            final result = _paginate(sortedAll);
+            // Return sorted IDs directly from the SortedIndex — only the
+            // requested page is copied out of the index.
+            final ordered = index.idsInOrder(descending: _sortDesc);
+            final result = _offset == null && _limit == null
+                ? ordered.toList()
+                : _paginate(ordered);
             final frozen = UnmodifiableListView<int>(result);
             if (cacheKey != null) _queryCache.set(cacheKey, frozen);
             return frozen;
@@ -544,23 +549,20 @@ class QueryBuilder {
 
     // Evaluate OR groups
     Set<int>? unionResult;
+    List<int>? singleGroupResult;
     for (final group in _orGroups) {
       if (group.isEmpty) continue;
 
-      // CBO: sort conditions by estimated result size (most selective first)
-      final sortedConditions = List<_Condition>.from(group);
-      sortedConditions.sort((a, b) {
-        final sizeA = _estimateSize(a);
-        final sizeB = _estimateSize(b);
-        return sizeA.compareTo(sizeB);
-      });
+      // CBO: sort conditions by estimated result size (most selective first).
+      // Estimates are computed once per condition, not once per comparison.
+      final plan = [
+        for (final cond in group) (cond: cond, est: _estimateSize(cond)),
+      ]..sort((a, b) => a.est.compareTo(b.est));
 
       // AND (intersect) within group
-      // OPTIMIZATION: Use sorted lists and merge instead of Set operations
       List<int>? groupResult;
-      for (int i = 0; i < sortedConditions.length; i++) {
+      for (final (:cond, :est) in plan) {
         if (groupResult != null && groupResult.isEmpty) break; // short-circuit
-        final cond = sortedConditions[i];
         final index = _getIndexForField(cond.field, cond);
 
         // Unindexed field → in-memory filtering (never silently discard the
@@ -571,54 +573,62 @@ class QueryBuilder {
           groupResult = await _fullScan(cond, groupResult);
           continue;
         }
+
+        // Few candidates compared to what this condition returns: check each
+        // candidate's indexed value (O(1) valueOf) — O(k) instead of
+        // materializing O(m) ids and intersecting them. Also turns a
+        // negation into a subtraction from the candidates rather than
+        // "every indexed id minus the matches".
+        //
+        // A probe is a random-access map lookup (~10x a sequential step), so
+        // for conditions whose evaluate() is a plain bucket copy or index
+        // slice the candidates must be clearly fewer; negations, isIn,
+        // contains, hash prefix scans and isNull pay a full index pass and
+        // are probed whenever k <= m.
+        if (groupResult != null) {
+          final cheapEval =
+              !cond.negated &&
+              (cond is _EqualsCondition ||
+                  cond is _TrueCondition ||
+                  (index is SortedIndex &&
+                      (cond is _RangeCondition ||
+                          cond is _StartsWithCondition)));
+          final limit = cheapEval ? est ~/ _probeRatio : est;
+          if (groupResult.length <= limit) {
+            final probe = cond.prober(index);
+            if (probe != null) {
+              groupResult = [
+                for (final id in groupResult)
+                  if (probe(index.valueOf(id))) id,
+              ];
+              continue;
+            }
+          }
+        }
+
         final matches = await cond.evaluate(index, this);
 
         if (groupResult == null) {
           // First evaluated condition: just convert to List
           groupResult = matches is List<int> ? matches : matches.toList();
         } else {
-          // Subsequent conditions: intersect with previous results
-          if (groupResult.isEmpty) break; // Short-circuit
-
-          // OPTIMIZATION: For small result sets, use Set intersection —
-          // built from the SMALLER side and iterating the larger one
-          // (previously always built the Set from the new matches, which can
-          // be millions of ids when the CBO misestimates selectivity).
-          if (groupResult.length < 1000) {
-            final matchList = matches is List<int> ? matches : matches.toList();
-            if (matchList.length <= groupResult.length) {
-              final matchSet = matchList.toSet();
-              groupResult = groupResult.where(matchSet.contains).toList();
-            } else {
-              final resultSet = groupResult.toSet();
-              groupResult = matchList.where(resultSet.contains).toList();
-            }
-          } else {
-            // Merge algorithm: O(n + m) instead of O(n * m)
-            final matchList = matches is List<int> ? matches : matches.toList();
-            if (!_isSorted(matchList)) matchList.sort();
-            if (!_isSorted(groupResult)) groupResult.sort();
-
-            final result = <int>[];
-            int i = 0, j = 0;
-            while (i < groupResult.length && j < matchList.length) {
-              if (groupResult[i] == matchList[j]) {
-                result.add(groupResult[i]);
-                i++;
-                j++;
-              } else if (groupResult[i] < matchList[j]) {
-                i++;
-              } else {
-                j++;
-              }
-            }
-            groupResult = result;
-          }
+          // O(k + m) intersection: mark the matches, keep the candidates
+          // found there (candidate order preserved). Replaces the old Set
+          // path (<1000) and the sort + merge path (O(m log m)).
+          final hit = _IdSet(matches);
+          groupResult = [
+            for (final id in groupResult)
+              if (hit.contains(id)) id,
+          ];
         }
       }
 
       if (groupResult != null && groupResult.isNotEmpty) {
-        if (unionResult == null) {
+        if (_orGroups.length == 1) {
+          // One group has no duplicates to merge: skip the union Set. Plain
+          // copy — the result may alias an index list and is sorted in place.
+          singleGroupResult = List<int>.of(groupResult);
+        } else if (unionResult == null) {
           unionResult = groupResult.toSet();
         } else {
           unionResult.addAll(groupResult);
@@ -626,7 +636,7 @@ class QueryBuilder {
       }
     }
 
-    final ids = (unionResult ?? {}).toList();
+    final ids = singleGroupResult ?? (unionResult ?? {}).toList();
     final result = _applySort(ids);
     final frozen = UnmodifiableListView<int>(result);
     if (cacheKey != null) _queryCache.set(cacheKey, frozen);
@@ -684,25 +694,37 @@ class QueryBuilder {
     return result;
   }
 
-  /// Quick check if a list is already sorted (for optimization)
-  bool _isSorted(List<int> list) {
-    for (int i = 1; i < list.length; i++) {
-      if (list[i] < list[i - 1]) return false;
-    }
-    return true;
-  }
+  /// Probing a cheap-to-evaluate condition must save at least this factor:
+  /// see the probe comment in [_findIds].
+  static const int _probeRatio = 8;
 
+  /// Estimated number of ids [cond] returns. Exact and allocation-free for
+  /// equals / isIn (bucket sizes) and for ranges / prefixes on a SortedIndex
+  /// (two binary searches); the index size otherwise. Unindexed conditions
+  /// always sort last.
   int _estimateSize(_Condition cond) {
     final index = _getIndexForField(cond.field, cond);
-    if (index == null) return 1000000; // No index = very expensive
-    // For equals, use the exact bucket size — O(1) for HashIndex.
+    if (index == null) return _unindexedCost;
+    final int? matched;
     if (cond is _EqualsCondition) {
-      return index.lookupCount(cond.value);
+      matched = index.lookupCount(cond.value);
+    } else if (cond is _InCondition) {
+      matched = cond.values.fold<int>(0, (n, v) => n + index.lookupCount(v));
+    } else if (cond is _RangeCondition && index is SortedIndex) {
+      matched = index.searchCount(cond.conditionType, cond.searchValue);
+    } else if (cond is _StartsWithCondition && index is SortedIndex) {
+      matched = index.searchCount('startsWith', cond.prefix);
+    } else {
+      matched = null;
     }
-    // For other conditions, use total index size as a rough proxy.
-    // This avoids running the full condition evaluation a second time.
-    return index.size;
+    if (matched == null) return index.size;
+    if (!cond.negated) return matched;
+    final rest = index.size - matched;
+    return rest < 0 ? 0 : rest;
   }
+
+  /// Larger than any index size (2^53 - 1: also exact on the web).
+  static const int _unindexedCost = 9007199254740991;
 
   /// Resolves the best index for a given field and condition.
   /// Automatically falls back to FTS index for string-based queries if no
@@ -762,20 +784,30 @@ class QueryBuilder {
           return _paginate(ids);
         }
 
-        // Fast path: SortedIndex has pre-sorted IDs directly from SplayTree
+        // Fast path: walk the SortedIndex in key order keeping our ids, and
+        // stop as soon as offset + limit of them are found (top-k without
+        // copying or scanning the rest of the index).
         if (idx is SortedIndex) {
-          final sortedAll = idx.sortedIds(descending: _sortDesc);
-          // Filter to only IDs in our result set
-          if (ids.isEmpty) {
-            // sortBy without filter — return all sorted IDs
-            return _paginate(sortedAll);
+          // An empty match set stays empty (previously it returned EVERY
+          // indexed doc: `where(...)` matching nothing + `sortBy` = all docs).
+          if (ids.isEmpty) return const [];
+          final pending = _IdSet(ids);
+          final need = _limit == null ? null : (_offset ?? 0) + _limit!;
+          final ordered = <int>[];
+          for (final id in idx.idsInOrder(descending: _sortDesc)) {
+            if (pending.remove(id)) {
+              ordered.add(id);
+              if (need != null && ordered.length >= need) break;
+            }
           }
-
-          // Simple and fast: use Set for O(1) lookups
-          final idSet = ids.toSet();
-          return _paginate(
-            sortedAll.where((id) => idSet.contains(id)).toList(),
-          );
+          // Docs without the sort field go last, as on the other sort paths
+          // (previously this path silently dropped them).
+          if (need == null || ordered.length < need) {
+            for (final id in ids) {
+              if (pending.remove(id)) ordered.add(id);
+            }
+          }
+          return _paginate(ordered);
         }
 
         // Generic path: build rank map and sort
@@ -803,11 +835,14 @@ class QueryBuilder {
     return _paginate(ids);
   }
 
-  List<int> _paginate(List<int> list) {
-    var result = list;
-    if (_offset != null) result = result.skip(_offset!).toList();
-    if (_limit != null) result = result.take(_limit!).toList();
-    return result;
+  /// Applies skip/limit. Returns [items] itself when it is a list and there
+  /// is no pagination; otherwise a new list holding only the page.
+  List<int> _paginate(Iterable<int> items) {
+    if (_offset == null && _limit == null && items is List<int>) return items;
+    var result = items;
+    if (_offset != null) result = result.skip(_offset!);
+    if (_limit != null) result = result.take(_limit!);
+    return result.toList();
   }
 
   /// Returns a human-readable description of the query execution plan.
@@ -859,6 +894,48 @@ class QueryBuilder {
   }
 }
 
+/// Membership set of document ids. Dense ids (the usual case: sequential
+/// keys) use one byte per id — sequential memory, several times faster than
+/// a hashed `Set<int>` at 10^5 ids; sparse or negative ids use a Set.
+class _IdSet {
+  Uint8List? _bits;
+  Set<int>? _set;
+
+  _IdSet(Iterable<int> ids) {
+    final list = ids is List<int> ? ids : ids.toList();
+    int minId = 0, maxId = -1;
+    for (final id in list) {
+      if (id > maxId) maxId = id;
+      if (id < minId) minId = id;
+    }
+    // At most ~8 bytes per id (a Set entry costs several times that).
+    if (minId >= 0 && maxId < (list.length << 3) + 4096) {
+      final bits = Uint8List(maxId + 1);
+      for (final id in list) {
+        bits[id] = 1;
+      }
+      _bits = bits;
+    } else {
+      _set = list.toSet();
+    }
+  }
+
+  bool contains(int id) {
+    final bits = _bits;
+    if (bits == null) return _set!.contains(id);
+    return id >= 0 && id < bits.length && bits[id] != 0;
+  }
+
+  /// Removes [id]; returns whether it was present.
+  bool remove(int id) {
+    final bits = _bits;
+    if (bits == null) return _set!.remove(id);
+    if (id < 0 || id >= bits.length || bits[id] == 0) return false;
+    bits[id] = 0;
+    return true;
+  }
+}
+
 // ─── Condition types ─────────────────────────────────────────────────────────
 
 abstract class _Condition {
@@ -871,7 +948,28 @@ abstract class _Condition {
   /// lacks the field). Used by the full-scan fallback for unindexed fields.
   /// Negation is applied by the caller, NOT here.
   bool matchesValue(dynamic value);
+
+  /// Predicate over a document's value in [index] (`index.valueOf(id)`,
+  /// null = not indexed) that is true exactly when [evaluate] on [index]
+  /// would return that document — negation included. Lets the planner
+  /// filter a small candidate set in O(k) instead of evaluating the whole
+  /// condition. Null when [index] cannot be probed exactly this way.
+  bool Function(dynamic value)? prober(SecondaryIndex index);
 }
+
+/// Equality exactly as [index] applies it in lookup(), or null for index
+/// types whose valueOf() is not a probe-able per-document value (FTS,
+/// composite, bitmask).
+bool Function(dynamic, dynamic)? _probeEquals(SecondaryIndex index) {
+  if (index is HashIndex) return _hashEquals;
+  if (index is SortedIndex) return _sortedEquals;
+  return null;
+}
+
+bool _hashEquals(dynamic a, dynamic b) =>
+    identical(a, b) || _indexEquals(a, b);
+
+bool _sortedEquals(dynamic a, dynamic b) => _compareValues(a, b) == 0;
 
 /// Unified total order for in-memory comparisons (mirrors SortedIndex):
 /// nums numerically, strings lexicographically, bools false < true,
@@ -960,6 +1058,14 @@ class _EqualsCondition implements _Condition {
 
   @override
   bool matchesValue(dynamic value) => _indexEquals(value, this.value);
+
+  @override
+  bool Function(dynamic)? prober(SecondaryIndex index) {
+    final eq = _probeEquals(index);
+    if (eq == null) return null;
+    final target = value;
+    return (v) => v != null && eq(v, target) != negated;
+  }
 }
 
 enum _RangeMode { between, greaterThan, greaterOrEqual, lessThan, lessOrEqual }
@@ -989,16 +1095,38 @@ class _RangeCondition implements _Condition {
     _RangeMode.lessOrEqual => 'lessThanOrEqualTo',
   };
 
+  /// The operand passed to `index.search(conditionType, ...)`.
+  dynamic get searchValue =>
+      mode == _RangeMode.between ? [low, high] : (low ?? high);
+
   @override
   Iterable<int> evaluate(SecondaryIndex index, QueryBuilder builder) {
-    final matched = index.search(
-      conditionType,
-      mode == _RangeMode.between ? [low, high] : (low ?? high),
-    );
+    final matched = index.search(conditionType, searchValue);
     if (!negated) return matched;
     final allIds = index.all().toSet();
     allIds.removeAll(matched);
     return allIds;
+  }
+
+  /// Only a SortedIndex answers ranges; the predicate mirrors its
+  /// lower/upper-bound slices using the same total order.
+  @override
+  bool Function(dynamic)? prober(SecondaryIndex index) {
+    if (index is! SortedIndex) return null;
+    final bool Function(dynamic) inRange;
+    if (mode == _RangeMode.between) {
+      final lo = low, hi = high;
+      inRange = (v) => _compareValues(v, lo) >= 0 && _compareValues(v, hi) <= 0;
+    } else {
+      final x = low ?? high;
+      inRange = switch (mode) {
+        _RangeMode.greaterThan => (v) => _compareValues(v, x) > 0,
+        _RangeMode.greaterOrEqual => (v) => _compareValues(v, x) >= 0,
+        _RangeMode.lessThan => (v) => _compareValues(v, x) < 0,
+        _ => (v) => _compareValues(v, x) <= 0,
+      };
+    }
+    return (v) => v != null && inRange(v) != negated;
   }
 
   @override
@@ -1039,6 +1167,16 @@ class _ContainsCondition implements _Condition {
   @override
   bool matchesValue(dynamic value) =>
       value is String && value.contains(substring);
+
+  /// Hash/Sorted indexes scan their values with `String.contains` (an empty
+  /// substring matches nothing); an FTS index is not probe-able.
+  @override
+  bool Function(dynamic)? prober(SecondaryIndex index) {
+    if (_probeEquals(index) == null) return null;
+    final sub = substring;
+    if (sub.isEmpty) return (v) => v != null && negated;
+    return (v) => v != null && (v is String && v.contains(sub)) != negated;
+  }
 }
 
 class _StartsWithCondition implements _Condition {
@@ -1064,6 +1202,17 @@ class _StartsWithCondition implements _Condition {
   @override
   bool matchesValue(dynamic value) =>
       value is String && value.startsWith(prefix);
+
+  /// Hash/Sorted indexes return every indexed id for an empty prefix, else
+  /// the String values starting with it (the SortedIndex prefix slice holds
+  /// exactly those).
+  @override
+  bool Function(dynamic)? prober(SecondaryIndex index) {
+    if (_probeEquals(index) == null) return null;
+    final p = prefix;
+    if (p.isEmpty) return (v) => v != null && !negated;
+    return (v) => v != null && (v is String && v.startsWith(p)) != negated;
+  }
 }
 
 /// Full-Text Search condition: matches documents where field text contains query words.
@@ -1093,6 +1242,9 @@ class _FtsCondition implements _Condition {
     final docTokens = _tokenizeForScan(value).toSet();
     return _tokenizeForScan(query).every(docTokens.contains);
   }
+
+  @override
+  bool Function(dynamic)? prober(SecondaryIndex index) => null;
 }
 
 /// Matches documents where field value is in the provided [values] set — O(k log n).
@@ -1121,6 +1273,14 @@ class _InCondition implements _Condition {
 
   @override
   bool matchesValue(dynamic value) => values.any((v) => _indexEquals(v, value));
+
+  @override
+  bool Function(dynamic)? prober(SecondaryIndex index) {
+    final eq = _probeEquals(index);
+    if (eq == null) return null;
+    final targets = values;
+    return (v) => v != null && targets.any((t) => eq(v, t)) != negated;
+  }
 }
 
 /// Matches documents where the indexed field is null (absent from index)
@@ -1156,6 +1316,15 @@ class _IsNullCondition implements _Condition {
   @override
   bool matchesValue(dynamic value) =>
       nullExpected ? value == null : value != null;
+
+  /// Indexed ⇔ valueOf != null; candidates always come from the primary
+  /// index, so isNull's "all docs minus indexed" is exactly "not indexed".
+  @override
+  bool Function(dynamic)? prober(SecondaryIndex index) {
+    if (_probeEquals(index) == null) return null;
+    final expectNull = nullExpected;
+    return (v) => (v == null) == expectNull;
+  }
 }
 
 /// Tautological condition: always matches all indexed documents.
@@ -1177,6 +1346,13 @@ class _TrueCondition implements _Condition {
 
   @override
   bool matchesValue(dynamic value) => !negated;
+
+  @override
+  bool Function(dynamic)? prober(SecondaryIndex index) {
+    if (_probeEquals(index) == null) return null;
+    final keep = !negated;
+    return (v) => v != null && keep;
+  }
 }
 
 // ─── Fluent condition builder ─────────────────────────────────────────────────
